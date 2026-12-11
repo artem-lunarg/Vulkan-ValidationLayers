@@ -58,8 +58,8 @@ class MapRangesRangeGenerator {
 
   protected:
     void UpdateCurrent() {
-        if (map_pos_ != map_->end()) {
-            current_ = range_ & map_pos_->first;
+        if (map_pos_.Valid()) {
+            current_ = range_ & map_pos_.Range();
         } else {
             current_ = {};
         }
@@ -128,7 +128,7 @@ class FilteredGeneratorGenerator {
         return gen_range;
     }
 
-    AccessRange FilterRange() const { return (filter_pos_ != filter_->end()) ? filter_pos_->first : AccessRange{}; }
+    AccessRange FilterRange() const { return filter_pos_.Valid() ? filter_pos_.Range() : AccessRange{}; }
     AccessRange GenRange() const { return *gen_; }
 
     AccessRange FastForwardFilter(const AccessRange& range) {
@@ -164,7 +164,7 @@ class FilteredGeneratorGenerator {
         auto gen_range = GenRange();
         if (gen_range.empty()) {
             current_ = {};
-            filter_pos_ = filter_->end();
+            filter_pos_ = {};
         } else {
             filter_pos_ = filter_->LowerBound(gen_range.begin);
             current_ = gen_range & FilterRange();
@@ -391,15 +391,34 @@ void ApplyCmdWaitEvents(SyncEnvironment& env, AccessContext& access_context,
 
     assert(barrier_sets.size() == 1 || (barrier_sets.size() == events.size()));
 
-    // Markup splits entries at barrier boundaries and fills map gaps and absent outside spans for
-    // layout transitions. This finalizes the map structure before collecting access state pointers
-    // for pending barriers.
-    //
-    // NOTE: event's global barriers can split() access map because EventSimpleRangeGenerator filters kFullRange.
-    // That's why, in contrast to ApplyBarrier, we need apply markup action also to global barriers.
-    // TODO: need a test that demonstrates this (when doing some work on syncval events)
+    // Pass 1: Infill all layout-transition ranges across all events first so every entry exists
+    // before any barrier splits boundaries.
     size_t barrier_set_index = 0;
     size_t barrier_set_incr = (barrier_sets.size() == 1) ? 0 : 1;
+    for (auto& event_shared : events) {
+        const auto& barrier_set = barrier_sets[barrier_set_index];
+        barrier_set_index += barrier_set_incr;
+        if (!event_shared) {
+            continue;
+        }
+        auto* sync_event = env.events_context.GetFromShared(event_shared);
+        if (!sync_event->first_scope) {
+            continue;  // [core validation check]
+        }
+        for (const SyncImageBarrier& barrier : barrier_set.image_barriers) {
+            if (barrier.IsLayoutTransition()) {
+                // The transition writes the whole barrier range, including regions that had
+                // no access before SetEvent. Only its source accesses are limited by the event.
+                auto range_gen = SubState(*barrier.image).MakeBarrierRangeGen(barrier.subresource_range);
+                ApplyMarkupFunctor markup_action(true);
+                access_context.UpdateMemoryAccessState(markup_action, range_gen);
+            }
+        }
+    }
+
+    // Pass 2: Split all non-transition barrier boundaries against the finalized set of entries.
+    // Event global barriers can split the access map because EventSimpleRangeGenerator filters kFullRange.
+    barrier_set_index = 0;
     for (auto& event_shared : events) {
         const auto& barrier_set = barrier_sets[barrier_set_index];
         barrier_set_index += barrier_set_incr;
@@ -424,26 +443,23 @@ void ApplyCmdWaitEvents(SyncEnvironment& env, AccessContext& access_context,
             }
         }
         for (const SyncImageBarrier& barrier : barrier_set.image_barriers) {
-            auto range_gen = SubState(*barrier.image).MakeBarrierRangeGen(barrier.subresource_range);
-            EventImageRangeGenerator filtered_range_gen(sync_event->FirstScope(), range_gen);
-            ApplyMarkupFunctor markup_action(barrier.IsLayoutTransition());
-            if (barrier.IsLayoutTransition()) {
-                // The transition writes the whole barrier range, including regions that had
-                // no access before SetEvent. Only its source accesses are limited by the event.
-                access_context.UpdateMemoryAccessState(markup_action, range_gen);
-            } else {
+            if (!barrier.IsLayoutTransition()) {
+                auto range_gen = SubState(*barrier.image).MakeBarrierRangeGen(barrier.subresource_range);
+                EventImageRangeGenerator filtered_range_gen(sync_event->FirstScope(), range_gen);
+                ApplyMarkupFunctor markup_action(false);
                 access_context.UpdateMemoryAccessState(markup_action, filtered_range_gen);
             }
         }
-        auto global_barriers_range_gen = EventSimpleRangeGenerator(sync_event->FirstScope(), kFullRange);
-        ApplyMarkupFunctor markup_action(false);
-        access_context.UpdateMemoryAccessState(markup_action, global_barriers_range_gen);
+        if (!barrier_set.memory_barriers.empty()) {
+            auto global_barriers_range_gen = EventSimpleRangeGenerator(sync_event->FirstScope(), kFullRange);
+            ApplyMarkupFunctor markup_action(false);
+            access_context.UpdateMemoryAccessState(markup_action, global_barriers_range_gen);
+        }
     }
 
-    // Apply barriers independently and store the result in the pending object.
+    // Pass 3: Collect barriers without inserting or splitting so AccessState* pointers stay stable.
     PendingBarriers pending_barriers;
     barrier_set_index = 0;
-    barrier_set_incr = (barrier_sets.size() == 1) ? 0 : 1;
     for (auto& event_shared : events) {
         const auto& barrier_set = barrier_sets[barrier_set_index];
         barrier_set_index += barrier_set_incr;
@@ -472,7 +488,7 @@ void ApplyCmdWaitEvents(SyncEnvironment& env, AccessContext& access_context,
                 const AccessRange range = barrier.range + base_address;
                 EventSimpleRangeGenerator range_gen(sync_event->FirstScope(), range);
 
-                access_context.UpdateMemoryAccessState(collect_barriers, range_gen);
+                access_context.VisitMemoryAccessState(collect_barriers, range_gen);
             }
         }
         for (const SyncImageBarrier& barrier : barrier_set.image_barriers) {
@@ -485,9 +501,9 @@ void ApplyCmdWaitEvents(SyncEnvironment& env, AccessContext& access_context,
             EventImageRangeGenerator filtered_range_gen(sync_event->FirstScope(), range_gen);
 
             if (barrier.IsLayoutTransition()) {
-                access_context.UpdateMemoryAccessState(collect_barriers, range_gen);
+                access_context.VisitMemoryAccessState(collect_barriers, range_gen);
             } else {
-                access_context.UpdateMemoryAccessState(collect_barriers, filtered_range_gen);
+                access_context.VisitMemoryAccessState(collect_barriers, filtered_range_gen);
             }
         }
         // TODO: because each iteration applies functor to the same range, investigate if it is
@@ -500,7 +516,7 @@ void ApplyCmdWaitEvents(SyncEnvironment& env, AccessContext& access_context,
                                                     pending_barriers);
 
             auto range_gen = global_range_gen;  // intentional copy
-            access_context.UpdateMemoryAccessState(collect_barriers, range_gen);
+            access_context.VisitMemoryAccessState(collect_barriers, range_gen);
         }
 
         // Apply the global barrier to the event itself (for race condition tracking)

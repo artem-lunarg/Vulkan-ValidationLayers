@@ -14,9 +14,6 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
- *
- * John Zulauf <jzulauf@lunarg.com>
- *
  */
 #pragma once
 
@@ -28,31 +25,23 @@
 
 #include <algorithm>
 #include <cassert>
-#include <map>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
+#include <new>
+#include <type_traits>
 #include <utility>
+
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace syncval {
 
-// There are two types of comparisons of AccessMap ranges:
-//  a)  Two non-empty, non-overlapping ranges.
-//      This happens when we compare two ranges from the access map, for example, during insert operation.
-//      The "less" comparison that works here is: (range_a.end <= range_b.begin)
-//
-//  b)  Non-empty range vs empty range. The empty range here is a single point passed to LowerBound.
-//      We compare this single point against non-empty ranges from the access map.
-//      The "less" comparison from a) works for b) too, except one configuration, when point A coincides
-//      with the beginning of non-empty range B. The comparison must return false here (e.g. not less).
-//      That's because the lower bound for such point A is a range B itself. The comparision from a) has
-//      to be extended with additional check: (range_a.begin < range_b.begin). This correctly handles
-//      this special case and does not affect result of (range_a.end <= range_b.begin) in all other cases.
-struct AccessMapCompare {
-    bool operator()(const AccessRange& a, const AccessRange& b) const { return a.end <= b.begin && a.begin < b.begin; }
-};
-
 // An AccessMap value describing accesses for the key's range.
 // In the common case, one access state covers the whole range.
-// Strided encoding represents accesses to multiple subranges
+// Strided encoding represents accesses to multiple subranges.
 struct AccessEntry {
     struct StridedAccess {
         StridedRange range;
@@ -67,21 +56,18 @@ struct AccessEntry {
     std::unique_ptr<StridedAccess> strided_access;
 
     AccessEntry(const AccessState& access_state) : access_state(access_state) {}
-    AccessEntry(const AccessEntry& other);
-    AccessEntry(AccessEntry&& other) = default;
+    AccessEntry(const AccessEntry& other) : access_state(other.access_state) {
+        if (other.strided_access) {
+            CopyStridedAccess(other);
+        }
+    }
+    AccessEntry(AccessEntry&& other) noexcept = default;
+    AccessEntry& operator=(const AccessEntry&) = delete;
+    AccessEntry& operator=(AccessEntry&&) = delete;
 
     void Assign(const AccessState& access);
-
-    // Resolve other into this entry.
-    // Apply global barriers to this entry before merging.
-    // If both entries are strided, their strided ranges must match
     void Resolve(const AccessEntry& other, const AccessStateFunction& apply_global_barriers, bool replace = false);
-
-    // Replace the strided access with a regular access if one of its states covers range.
-    // The entry must only be used within range afterwards
     void TryCollapseStridedAccess(const AccessRange& range);
-
-    // Check whether this entry and the adjacent |other| entry can share one access state
     bool CanMerge(const AccessEntry& other) const;
 
     AccessState& GetInsideAccessState() { return strided_access ? strided_access->access_state : access_state; }
@@ -93,7 +79,6 @@ struct AccessEntry {
         return !other.strided_access || IsStridedRangeCompatible(other.strided_access->range);
     }
 
-    // Visit each stored access state once. An absent outside state is skipped
     template <typename Action>
     void VisitStates(const Action& action) {
         if (!strided_access || strided_access->has_outside_state) {
@@ -113,9 +98,6 @@ struct AccessEntry {
         }
     }
 
-    // Visit each access state within range once, in address order. The action receives
-    // the state's first span and a non-null state pointer. An absent outside state is skipped.
-    // |range| must be contained within the entry's key range
     template <typename Action>
     bool VisitStates(AccessRange range, const Action& action) const {
         if (!strided_access) {
@@ -142,9 +124,6 @@ struct AccessEntry {
         return false;
     }
 
-    // Visit inside and outside spans of the strided range in address order,
-    // or |range| for a regular entry. An absent outside state is reported as null.
-    // |range| must be contained within the entry's key range
     template <typename Action>
     bool VisitSpans(AccessRange range, const Action& action) const {
         if (!strided_access) {
@@ -166,53 +145,289 @@ struct AccessEntry {
         }
         return false;
     }
+
+  private:
+    void CopyStridedAccess(const AccessEntry& other);
 };
 
-// Implements an ordered map of non-overlapping, non-empty ranges
+// Ordered map of non-overlapping, non-empty ranges backed by a Slotted SoA B+ Tree
+// with a 64-entry thread-local leaf TLB cache.
+// - Internal nodes hold 32 max_end keys + child pointers (tail padded with UINT64_MAX).
+// - Leaf nodes hold 16 ends/begins/slot indices + 16 AccessEntry slots (zero intra-leaf entry moves).
 class AccessMap {
-    using ImplMap = std::map<AccessRange, AccessEntry, AccessMapCompare>;
+    static constexpr uint16_t kLeafCap = 16;
+    static constexpr uint16_t kInternalCap = 32;
+    static constexpr uint16_t kLeafMergeThreshold = 4;
+    static constexpr uint16_t kLeafCoalesceLimit = 12;
+    static constexpr ResourceAddress kMaxAddress = std::numeric_limits<ResourceAddress>::max();
+
+    struct InternalNode;
+
+    struct Node {
+        InternalNode* parent;
+        uint16_t count;
+        uint8_t is_leaf;
+        uint8_t pad;
+        uint32_t free_mask;  // Used by LeafNode (bit i == 1 means entry slot i is free)
+    };
+
+    struct InternalNode : Node {
+        // Empty ctor avoids zero-initializing arrays before padding/filling.
+        InternalNode() noexcept {}
+        ResourceAddress max_end[kInternalCap];
+        Node* children[kInternalCap];
+    };
+
+    struct LeafNode : Node {
+        static constexpr uint32_t kFullMask = (1u << kLeafCap) - 1u;
+
+        // Empty ctor avoids zero-initializing the uninitialized entry buffer.
+        LeafNode() noexcept {}
+
+        LeafNode* prev;
+        LeafNode* next;
+        ResourceAddress ends[kLeafCap];
+        ResourceAddress begins[kLeafCap];
+        uint8_t slot[kLeafCap];
+        alignas(AccessEntry) unsigned char entry_storage[kLeafCap * sizeof(AccessEntry)];
+
+        void* RawSlot(uint8_t s) noexcept { return entry_storage + s * sizeof(AccessEntry); }
+        AccessEntry* SlotPtr(uint8_t s) noexcept {
+            return std::launder(reinterpret_cast<AccessEntry*>(entry_storage + s * sizeof(AccessEntry)));
+        }
+        const AccessEntry* SlotPtr(uint8_t s) const noexcept {
+            return std::launder(reinterpret_cast<const AccessEntry*>(entry_storage + s * sizeof(AccessEntry)));
+        }
+        AccessEntry& EntryAt(uint16_t i) noexcept { return *SlotPtr(slot[i]); }
+        const AccessEntry& EntryAt(uint16_t i) const noexcept { return *SlotPtr(slot[i]); }
+
+        static uint32_t FreeMaskAfterDense(uint16_t cnt) noexcept {
+            return (cnt >= kLeafCap) ? 0u : (kFullMask & ~((1u << cnt) - 1u));
+        }
+
+        uint8_t AllocSlot() noexcept {
+            assert(free_mask != 0);
+            unsigned long bit = 0;
+#ifdef _MSC_VER
+            _BitScanForward(&bit, free_mask);
+#else
+            bit = static_cast<unsigned long>(__builtin_ctz(free_mask));
+#endif
+            free_mask &= ~(1u << bit);
+            return static_cast<uint8_t>(bit);
+        }
+
+        void FreeSlot(uint8_t s) noexcept {
+            assert(s < kLeafCap && (free_mask & (1u << s)) == 0);
+            free_mask |= (1u << s);
+        }
+    };
+
+    struct alignas(32) TlbEntry {
+        uint64_t version;
+        ResourceAddress min_end;
+        ResourceAddress max_end;
+        const LeafNode* leaf;
+    };
+    static constexpr size_t kTlbSize = 64;
+    static thread_local TlbEntry tl_tlb_[kTlbSize];
+
+    static inline size_t TlbIndex(uint64_t version, ResourceAddress x) noexcept {
+        const uint64_t h = (version * 0x9E3779B97F4A7C15ULL) ^ ((x >> 10) * 0xBF58476D1CE4E5B9ULL);
+        return static_cast<size_t>((h >> 58) & (kTlbSize - 1));
+    }
 
   public:
-    using index_type = ResourceAddress;
-    using value_type = ImplMap::value_type;
-    using iterator = ImplMap::iterator;
-    using const_iterator = ImplMap::const_iterator;
+    template <bool IsConst>
+    class IteratorBase {
+        using LeafPtr = std::conditional_t<IsConst, const LeafNode*, LeafNode*>;
+        using EntryRef = std::conditional_t<IsConst, const AccessEntry&, AccessEntry&>;
 
-  public:
-    // Use explicit assignment to control all places where this happens
+      public:
+        IteratorBase() noexcept = default;
+        template <bool OtherConst, typename = std::enable_if_t<IsConst && !OtherConst>>
+        IteratorBase(const IteratorBase<OtherConst>& other) noexcept : leaf_(other.leaf_), idx_(other.idx_) {}
+
+        bool Valid() const noexcept { return leaf_ != nullptr; }
+        ResourceAddress Begin() const noexcept { return leaf_->begins[idx_]; }
+        ResourceAddress End() const noexcept { return leaf_->ends[idx_]; }
+        AccessRange Range() const noexcept { return {leaf_->begins[idx_], leaf_->ends[idx_]}; }
+        EntryRef Entry() const noexcept { return leaf_->EntryAt(idx_); }
+
+        IteratorBase& operator++() noexcept {
+            if (++idx_ == leaf_->count) {
+                leaf_ = leaf_->next;
+                idx_ = 0;
+            }
+            return *this;
+        }
+
+        bool operator==(const IteratorBase& rhs) const noexcept { return leaf_ == rhs.leaf_ && idx_ == rhs.idx_; }
+        bool operator!=(const IteratorBase& rhs) const noexcept { return !(*this == rhs); }
+
+      private:
+        friend class AccessMap;
+        template <bool>
+        friend class IteratorBase;
+
+        IteratorBase(LeafPtr leaf, uint16_t idx) noexcept : leaf_(leaf), idx_(idx) {}
+
+        LeafPtr leaf_ = nullptr;
+        uint16_t idx_ = 0;
+    };
+
+    using iterator = IteratorBase<false>;
+    using const_iterator = IteratorBase<true>;
+
+    AccessMap() noexcept = default;
+    ~AccessMap() { Clear(); }
+    AccessMap(const AccessMap&) = delete;
+    AccessMap& operator=(const AccessMap&) = delete;
+    AccessMap& operator=(AccessMap&&) = delete;
+
+    // Explicit copy assignment to control all places where full map copies happen
     void Assign(const AccessMap& other);
-    AccessMap& operator=(const AccessMap& other) = delete;
-    AccessMap& operator=(AccessMap&& other) = delete;
+    void Clear() noexcept;
+    size_t Size() const noexcept { return size_; }
 
-    iterator begin() { return impl_map_.begin(); }
-    const_iterator begin() const { return impl_map_.begin(); }
-    iterator end() { return impl_map_.end(); }
-    const_iterator end() const { return impl_map_.end(); }
+    iterator First() noexcept { return iterator(head_, 0); }
+    const_iterator First() const noexcept { return const_iterator(head_, 0); }
 
-    iterator LowerBound(ResourceAddress range_begin);
-    const_iterator LowerBound(ResourceAddress range_begin) const;
-    size_t Size() const { return impl_map_.size(); }
+    iterator LowerBound(ResourceAddress range_begin) noexcept {
+        auto [leaf, idx] = FindLowerBound(range_begin);
+        return iterator(const_cast<LeafNode*>(leaf), idx);
+    }
+    const_iterator LowerBound(ResourceAddress range_begin) const noexcept {
+        auto [leaf, idx] = FindLowerBound(range_begin);
+        return const_iterator(leaf, idx);
+    }
 
-    void Clear() { impl_map_.clear(); }
-    iterator Erase(const iterator& pos);
-    void Erase(iterator first, iterator last);
-    // Merge at least two entries in [first, last), retaining the last entry's state.
-    // The caller must ensure the entries are adjacent and their states can be merged.
-    iterator Merge(iterator first, iterator last);
-    iterator Insert(const_iterator hint, const AccessRange& range, const AccessEntry& entry);
-    iterator InfillGap(const_iterator range_lower_bound, const AccessRange& range, const AccessState& access_state);
+    template <typename Fn>
+    void ForEach(Fn&& fn) {
+        for (LeafNode* leaf = head_; leaf != nullptr; leaf = leaf->next) {
+            for (uint16_t i = 0; i < leaf->count; ++i) {
+                fn(AccessRange(leaf->begins[i], leaf->ends[i]), leaf->EntryAt(i));
+            }
+        }
+    }
+
+    template <typename Fn>
+    void ForEach(Fn&& fn) const {
+        for (const LeafNode* leaf = head_; leaf != nullptr; leaf = leaf->next) {
+            for (uint16_t i = 0; i < leaf->count; ++i) {
+                fn(AccessRange(leaf->begins[i], leaf->ends[i]), leaf->EntryAt(i));
+            }
+        }
+    }
+
+    // Insert a non-empty range into a known non-overlapping gap immediately before |pos|
+    // (or at the end when !pos.Valid()). Returns an iterator to the inserted entry.
+    iterator InsertBefore(iterator pos, const AccessRange& range, const AccessEntry& entry);
+    iterator InsertBefore(iterator pos, const AccessRange& range, const AccessState& access_state);
+
+    // Split entry at |pos| at |split_point|. Returns an iterator to the lower half.
+    iterator Split(iterator pos, ResourceAddress split_point);
+
+    // Erase entry at |pos|. Returns an iterator to the next entry (or invalid iterator).
+    iterator Erase(iterator pos);
+
+    // Merge |count| (>= 2) adjacent entries starting at |first|, retaining the last entry's state.
+    // Returns an iterator to the merged entry.
+    iterator Merge(iterator first, size_t count);
+
     void InfillGaps(const AccessRange& range, const AccessState& access_state);
-    iterator Split(const iterator split_it, const index_type& index);
     void ConvertToRegularEntries(AccessRange range);
 
-    AccessMap() : impl_map_(AccessMapCompare()) {}
-
   private:
-    // No replacement insert
-    std::pair<iterator, bool> Insert(const AccessRange& range, const AccessEntry& entry);
+    static inline uint16_t CountLessEq8(const ResourceAddress* a, ResourceAddress x) noexcept {
+        const uint32_t c0 = static_cast<uint32_t>(a[0] <= x) + static_cast<uint32_t>(a[1] <= x) + static_cast<uint32_t>(a[2] <= x) +
+                            static_cast<uint32_t>(a[3] <= x);
+        const uint32_t c1 = static_cast<uint32_t>(a[4] <= x) + static_cast<uint32_t>(a[5] <= x) + static_cast<uint32_t>(a[6] <= x) +
+                            static_cast<uint32_t>(a[7] <= x);
+        return static_cast<uint16_t>(c0 + c1);
+    }
 
-  private:
-    ImplMap impl_map_;
+    static inline uint16_t FindFirstGreater16(const ResourceAddress* a, ResourceAddress x) noexcept {
+        const uint16_t off = (a[8] <= x) ? 8 : 0;
+        return static_cast<uint16_t>(off + CountLessEq8(a + off, x));
+    }
+
+    static inline uint16_t FindFirstGreater32(const ResourceAddress* a, ResourceAddress x) noexcept {
+        uint16_t off = (a[16] <= x) ? 16 : 0;
+        off = static_cast<uint16_t>(off + ((a[off + 8] <= x) ? 8 : 0));
+        return static_cast<uint16_t>(off + CountLessEq8(a + off, x));
+    }
+
+    inline std::pair<const LeafNode*, uint16_t> FindLowerBound(ResourceAddress range_begin) const noexcept {
+        if (!root_) {
+            return {nullptr, 0};
+        }
+        if (root_->is_leaf) {
+            const auto* leaf = static_cast<const LeafNode*>(root_);
+            if (leaf->ends[leaf->count - 1] <= range_begin) {
+                return {nullptr, 0};
+            }
+            return {leaf, FindFirstGreater16(leaf->ends, range_begin)};
+        }
+
+        assert(version_ != 0);
+        TlbEntry& te = tl_tlb_[TlbIndex(version_, range_begin)];
+        if (te.version == version_ && range_begin >= te.min_end && range_begin < te.max_end) {
+            return {te.leaf, FindFirstGreater16(te.leaf->ends, range_begin)};
+        }
+
+        const auto* root_in = static_cast<const InternalNode*>(root_);
+        if (root_in->max_end[root_in->count - 1] <= range_begin) {
+            return {nullptr, 0};
+        }
+
+        ResourceAddress min_end = 0;
+        const Node* node = root_;
+        do {
+            const auto* in = static_cast<const InternalNode*>(node);
+            const uint16_t ci = FindFirstGreater32(in->max_end, range_begin);
+            if (ci > 0) {
+                min_end = in->max_end[ci - 1];
+            }
+            node = in->children[ci];
+        } while (!node->is_leaf);
+
+        const auto* leaf = static_cast<const LeafNode*>(node);
+        const uint16_t idx = FindFirstGreater16(leaf->ends, range_begin);
+        te.version = version_;
+        te.min_end = min_end;
+        te.max_end = leaf->ends[leaf->count - 1];
+        te.leaf = leaf;
+        return {leaf, idx};
+    }
+
+    static InternalNode* AllocInternal();
+    static LeafNode* AllocLeaf();
+    static ResourceAddress NodeMaxEnd(const Node* node) noexcept;
+    static uint16_t FindChildIndex(const InternalNode* parent, const Node* child) noexcept;
+    static void DestroyEntryRange(LeafNode* leaf, uint16_t from, uint16_t to) noexcept;
+    static void ShiftLeft(LeafNode* leaf, uint16_t dst, uint16_t src, uint16_t count) noexcept;
+    static void ShiftRightByOne(LeafNode* leaf, uint16_t from, uint16_t count) noexcept;
+    static void DestroySubtree(Node* node) noexcept;
+    static Node* CloneSubtree(const Node* src, InternalNode* parent, LeafNode*& head, LeafNode*& prev);
+
+    void BumpVersion() noexcept;
+    void UpdateMaxEnd(Node* node) noexcept;
+    void LinkLeafAfter(LeafNode* left, LeafNode* right) noexcept;
+    void UnlinkLeaf(LeafNode* leaf) noexcept;
+    void InsertChildAfter(Node* left, Node* right);
+    void RemoveChild(Node* child) noexcept;
+    LeafNode* SplitLeaf(LeafNode* leaf);
+    void TryCoalesceWithNext(LeafNode* leaf) noexcept;
+
+    template <typename ConstructFn>
+    iterator InsertAt(iterator pos, const AccessRange& range, ConstructFn&& construct_entry);
+
+    Node* root_ = nullptr;
+    LeafNode* head_ = nullptr;
+    LeafNode* tail_ = nullptr;
+    size_t size_ = 0;
+    uint64_t version_ = 0;
 };
 
 // Split a range into pieces bound by the intersection of the iterator's range and the supplied range
@@ -222,65 +437,47 @@ AccessMap::iterator Split(AccessMap::iterator pos, AccessMap& map, const AccessR
 void Consolidate(AccessMap& map);
 
 // Apply an operation over a range map, infilling where content is absent, updating where content is present.
-// The passed pos must either be a lower bound (can be the end iterator) or be strictly less than the range.
+// The passed pos must either be a lower bound (or invalid) or be strictly less than the range.
 // Map entries that intersect range.begin or range.end are split at the intersection point.
 template <typename InfillUpdateOps>
 AccessMap::iterator InfillUpdateRange(AccessMap& map, AccessMap::iterator pos, const AccessRange& range,
                                       const InfillUpdateOps& ops) {
     assert(range.non_empty());
+    assert(pos == map.LowerBound(range.begin) || pos.Range().strictly_less(range));
 
-    const auto end = map.end();
-    assert(pos == map.LowerBound(range.begin) || pos->first.strictly_less(range));
-
-    if (pos != end && pos->first.strictly_less(range)) {
-        // pos is not a lower bound for the range (pos < range), but if the range is
-        // monotonically increasing, the next map entry may be the lower bound
+    if (pos.Valid() && pos.Range().strictly_less(range)) {
+        // If ranges are monotonically increasing, the next map entry may be the lower bound
         ++pos;
-
-        // If the new pos is not a lower bound, run the full search
-        if (pos != end && pos->first.strictly_less(range)) {
+        if (pos.Valid() && pos.Range().strictly_less(range)) {
             pos = map.LowerBound(range.begin);
         }
     }
     assert(pos == map.LowerBound(range.begin));
 
-    if (pos != end && range.begin > pos->first.begin) {
-        // Lower bound starts before the range.
-        // Split the entry so that a new entry starts exactly at the range.begin
+    if (pos.Valid() && range.begin > pos.Begin()) {
         pos = map.Split(pos, range.begin);
         ++pos;
     }
 
-    AccessMap::index_type current_begin = range.begin;
-    while (pos != end && current_begin < range.end) {
-        if (current_begin < pos->first.begin) {  // infill the gap
-            const AccessRange gap_range(current_begin, std::min(range.end, pos->first.begin));
-
-            ops.infill(map, pos, gap_range);
-
-            // Advance current location.
-            // Do not advance pos, as it's the next map entry to visit
-            current_begin = pos->first.begin;
-        } else {  // update existing entry
-            assert(current_begin == pos->first.begin);
-
-            // Split the current map entry if it goes beyond range.end.
-            // This ensures the update is restricted to the given range.
-            if (pos->first.end > range.end) {
+    ResourceAddress current_begin = range.begin;
+    while (pos.Valid() && current_begin < range.end) {
+        if (current_begin < pos.Begin()) {
+            const AccessRange gap_range(current_begin, std::min(range.end, pos.Begin()));
+            pos = ops.infill(map, pos, gap_range);
+            current_begin = gap_range.end;
+        } else {
+            assert(current_begin == pos.Begin());
+            if (pos.End() > range.end) {
                 pos = map.Split(pos, range.end);
             }
-
             ops.update(pos);
-
-            // Advance both current location and map entry
-            current_begin = pos->first.end;
+            current_begin = pos.End();
             ++pos;
         }
     }
 
-    // Fill to the end if needed
     if (current_begin < range.end) {
-        ops.infill(map, pos, AccessRange(current_begin, range.end));
+        pos = ops.infill(map, pos, AccessRange(current_begin, range.end));
     }
     return pos;
 }

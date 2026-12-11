@@ -410,7 +410,7 @@ struct ApplySingleImageBarrierFunctor {
             return pos_hint;
         }
         // Create a new range for layout transition write access
-        auto inserted = accesses->Insert(pos_hint, range, AccessState::DefaultAccessState());
+        auto inserted = accesses->InsertBefore(pos_hint, range, AccessState::DefaultAccessState());
         return inserted;
     }
 
@@ -456,14 +456,16 @@ static void ApplySingleMemoryBarrier(QueueId queue_id, AccessContext& access_con
 //
 static void ApplyMultipleBarriers(QueueId queue_id, AccessContext& access_context, const BarrierSet& barrier_set,
                                   ResourceUsageTag tag) {
-    // Apply markup action.
-    // Markup splits entries at barrier boundaries and fills map gaps and absent outside spans for
-    // layout transitions. This finalizes the map structure before collecting access state pointers
-    // for pending barriers.
-    //
-    // NOTE: it is enough to apply markup action to buffer and image barriers. The global barriers
-    // do not use infill operations (no layout transitions) and also do not split access map ranges
-    // because global barriers are applied to the full range.
+    // Pass 1: Infill all layout-transition ranges first so every entry exists before splitting.
+    for (const SyncImageBarrier& barrier : barrier_set.image_barriers) {
+        if (barrier.IsLayoutTransition()) {
+            auto range_gen = SubState(*barrier.image).MakeBarrierRangeGen(barrier.subresource_range);
+            ApplyMarkupFunctor markup_action(true);
+            access_context.UpdateMemoryAccessState(markup_action, range_gen);
+        }
+    }
+    // Pass 2: Split all non-transition barrier boundaries against the finalized set of entries.
+    // Global barriers apply to kFullRange and require no splits.
     for (const SyncBufferBarrier& barrier : barrier_set.buffer_barriers) {
         if (SimpleBinding(*barrier.buffer)) {
             const VkDeviceSize base_address = ResourceBaseAddress(*barrier.buffer);
@@ -473,12 +475,14 @@ static void ApplyMultipleBarriers(QueueId queue_id, AccessContext& access_contex
         }
     }
     for (const SyncImageBarrier& barrier : barrier_set.image_barriers) {
-        auto range_gen = SubState(*barrier.image).MakeBarrierRangeGen(barrier.subresource_range);
-        ApplyMarkupFunctor markup_action(barrier.IsLayoutTransition());
-        access_context.UpdateMemoryAccessState(markup_action, range_gen);
+        if (!barrier.IsLayoutTransition()) {
+            auto range_gen = SubState(*barrier.image).MakeBarrierRangeGen(barrier.subresource_range);
+            ApplyMarkupFunctor markup_action(false);
+            access_context.UpdateMemoryAccessState(markup_action, range_gen);
+        }
     }
 
-    // Use PendingBarriers to collect barriers that must be applied independently
+    // Pass 3: Collect barriers without inserting or splitting so AccessState* pointers stay stable.
     PendingBarriers pending_barriers;
     for (const SyncBufferBarrier& barrier : barrier_set.buffer_barriers) {
         if (SimpleBinding(*barrier.buffer)) {
@@ -489,7 +493,7 @@ static void ApplyMultipleBarriers(QueueId queue_id, AccessContext& access_contex
             const VkDeviceSize base_address = ResourceBaseAddress(*barrier.buffer);
             const AccessRange range = barrier.range + base_address;
 
-            access_context.UpdateMemoryAccessState(collect_barriers, range);
+            access_context.VisitMemoryAccessState(collect_barriers, range);
         }
     }
     for (const SyncImageBarrier& barrier : barrier_set.image_barriers) {
@@ -499,7 +503,7 @@ static void ApplyMultipleBarriers(QueueId queue_id, AccessContext& access_contex
 
         auto range_gen = SubState(*barrier.image).MakeBarrierRangeGen(barrier.subresource_range);
 
-        access_context.UpdateMemoryAccessState(collect_barriers, range_gen);
+        access_context.VisitMemoryAccessState(collect_barriers, range_gen);
     }
 
     // Do kFullRange update only when there is multiple memory barriers.
@@ -509,7 +513,7 @@ static void ApplyMultipleBarriers(QueueId queue_id, AccessContext& access_contex
             const BarrierScope barrier_scope(barrier, queue_id);
             CollectBarriersFunctor collect_barriers(access_context, barrier_scope, barrier, false, vvl::kNoIndex32,
                                                     pending_barriers);
-            access_context.UpdateMemoryAccessState(collect_barriers, kFullRange);
+            access_context.VisitMemoryAccessState(collect_barriers, kFullRange);
         }
     }
 

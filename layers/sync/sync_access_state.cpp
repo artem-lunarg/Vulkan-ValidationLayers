@@ -244,9 +244,11 @@ HazardResult AccessState::DetectBarrierHazard(const SyncAccessInfo& usage_info, 
             //  * The current read state is a superset of the scoped one
             //  * The stage order is the same.
             assert(last_read_count >= scope_read_count);
+            const ReadState* scope_reads = scope_state.ReadsPtr();
+            const ReadState* current_reads = ReadsPtr();
             for (uint32_t read_idx = 0; read_idx < scope_read_count; ++read_idx) {
-                const ReadState& scope_read = scope_state.last_reads[read_idx];
-                const ReadState& current_read = last_reads[read_idx];
+                const ReadState& scope_read = scope_reads[read_idx];
+                const ReadState& current_read = current_reads[read_idx];
                 assert(scope_read.stage == current_read.stage);
                 if (current_read.tag > event_tag) {
                     // The read is more recent than the set event scope, thus no barrier from the wait/ILT.
@@ -262,7 +264,7 @@ HazardResult AccessState::DetectBarrierHazard(const SyncAccessInfo& usage_info, 
                 }
             }
             if (last_read_count > scope_read_count) {
-                const ReadState& current_read = last_reads[scope_read_count];
+                const ReadState& current_read = current_reads[scope_read_count];
                 return HazardResult::HazardVsPriorRead(this, usage_info, WRITE_AFTER_READ, current_read);
             }
         } else if (last_write.has_value()) {
@@ -279,17 +281,18 @@ HazardResult AccessState::DetectBarrierHazard(const SyncAccessInfo& usage_info, 
 
 void AccessState::AddRead(const ReadState& read) {
     if (last_read_count == 0) {
-        single_last_read = read;
-        last_reads = &single_last_read;
+        ::new (static_cast<void*>(&reads_storage_.single)) ReadState(read);
         last_read_count = 1;
     } else {  // last_read_count > 0
         auto new_reads = new ReadState[last_read_count + 1];
-        std::memcpy(new_reads, last_reads, last_read_count * sizeof(ReadState));
-        if (last_read_count > 1) {
-            delete[] last_reads;
+        if (last_read_count == 1) {
+            new_reads[0] = reads_storage_.single;
+        } else {
+            std::memcpy(new_reads, reads_storage_.multi, last_read_count * sizeof(ReadState));
+            delete[] reads_storage_.multi;
         }
         new_reads[last_read_count] = read;
-        last_reads = new_reads;
+        reads_storage_.multi = new_reads;
         last_read_count++;
     }
 }
@@ -298,14 +301,16 @@ void AccessState::MergeReads(const AccessState& other) {
     // Merge the read states
     const uint32_t pre_merge_count = last_read_count;
     const auto pre_merge_stages = last_read_stages;
+    const ReadState* other_reads = other.ReadsPtr();
     for (uint32_t other_read_index = 0; other_read_index < other.last_read_count; other_read_index++) {
-        auto& other_read = other.last_reads[other_read_index];
+        const auto& other_read = other_reads[other_read_index];
         if (pre_merge_stages & other_read.stage) {
             // Merge in the barriers for read stages that exist in *both* this and other
             // TODO: This is N^2 with stages... perhaps the ReadStates should be sorted by stage index.
             //       but we should wait on profiling data for that.
+            ReadState* my_reads = ReadsPtr();
             for (uint32_t my_read_index = 0; my_read_index < pre_merge_count; my_read_index++) {
-                auto& my_read = last_reads[my_read_index];
+                auto& my_read = my_reads[my_read_index];
                 if (other_read.stage == my_read.stage) {
                     if (my_read.tag < other_read.tag) {
                         // Other is more recent, copy in the state
@@ -442,12 +447,29 @@ void AccessState::SetWrite(SyncAccessIndex access_index, const AttachmentAccess&
 
 void AccessState::ClearWrite() { last_write.reset(); }
 
+void AccessState::CopyMultiReads(const AccessState& other) {
+    static_assert(std::is_trivially_copyable_v<ReadState>, "ReadState must be trivially copyable");
+    assert(other.last_read_count > 1);
+    ReadState* new_reads = new ReadState[other.last_read_count];
+    std::memcpy(new_reads, other.reads_storage_.multi, other.last_read_count * sizeof(ReadState));
+    reads_storage_.multi = new_reads;
+    last_read_count = other.last_read_count;
+}
+
+void AccessState::FreeMultiReads() noexcept {
+    assert(last_read_count > 1);
+    delete[] reads_storage_.multi;
+    reads_storage_.multi = nullptr;
+    last_read_count = 0;
+}
+
 void AccessState::ClearReadStates() {
     if (last_read_count > 1) {
-        delete[] last_reads;
+        FreeMultiReads();
+    } else {
+        reads_storage_.multi = nullptr;
+        last_read_count = 0;
     }
-    last_reads = nullptr;
-    last_read_count = 0;
 }
 
 void AccessState::ClearRead() {
@@ -528,12 +550,13 @@ void AccessState::CollectPendingBarriers(const BarrierScope& barrier_scope, cons
             stages_in_scope |= read_access.stage;
         }
     }
+    ReadState* reads_ptr = ReadsPtr();
     for (ReadState& read_access : GetReads()) {
         if ((read_access.stage | read_access.sync_stages) & stages_in_scope) {
             // If this stage, or any stage known to be synchronized after it are in scope, apply the barrier to this read.
             // NOTE: Forwarding barriers to known prior stages changes the sync_stages from shallow to deep, because the
             // barriers used to determine sync_stages have been propagated to all known earlier stages
-            pending_barriers.AddReadBarrier(this, (uint32_t)(&read_access - last_reads), barrier);
+            pending_barriers.AddReadBarrier(this, (uint32_t)(&read_access - reads_ptr), barrier);
         }
     }
 }
@@ -657,7 +680,7 @@ void AccessState::ApplyPendingReadBarrier(const PendingReadBarrier& read_barrier
         return;
     }
 
-    ReadState& read_state = last_reads[read_barrier.last_reads_index];
+    ReadState& read_state = ReadsPtr()[read_barrier.last_reads_index];
     read_state.barriers |= read_barrier.barriers;
     read_execution_barriers |= read_barrier.barriers;
 }
@@ -701,48 +724,35 @@ void AccessState::ApplySemaphore(const SemaphoreScope& signal, const SemaphoreSc
     if (last_write.has_value()) last_write->dependency_chain = read_execution_barriers;
 }
 
-// Copies everything except read states which need custom logic
-void AccessState::CopySimpleMembers(const AccessState& other) {
-    next_global_barrier_index = other.next_global_barrier_index;
-
-    last_write = other.last_write;
-
-    last_read_stages = other.last_read_stages;
-    read_execution_barriers = other.read_execution_barriers;
-
-    input_attachment_read = other.input_attachment_read;
-}
-
-AccessState::AccessState(const AccessState& other) { Assign(other); }
-
 void AccessState::Assign(const AccessState& other) {
-    CopySimpleMembers(other);
+    if (this == &other) {
+        return;
+    }
     ClearReadStates();
-    for (const ReadState& read : other.GetReads()) {
-        AddRead(read);
+    CopySimpleMembers(other);
+    if (other.last_read_count == 1) {
+        ::new (static_cast<void*>(&reads_storage_.single)) ReadState(other.reads_storage_.single);
+        last_read_count = 1;
+    } else if (other.last_read_count > 1) {
+        CopyMultiReads(other);
     }
 }
 
-AccessState::AccessState(AccessState&& other) { Assign(std::move(other)); }
-
 void AccessState::Assign(AccessState&& other) {
+    if (this == &other) {
+        return;
+    }
     ClearReadStates();
     CopySimpleMembers(other);
 
     last_read_count = other.last_read_count;
-    single_last_read = other.single_last_read;
-
-    if (other.last_read_count == 1) {
-        last_reads = &single_last_read;
-    } else {
-        last_reads = other.last_reads;
+    if (last_read_count == 1) {
+        ::new (static_cast<void*>(&reads_storage_.single)) ReadState(other.reads_storage_.single);
+    } else if (last_read_count > 1) {
+        reads_storage_.multi = other.reads_storage_.multi;
+        other.reads_storage_.multi = nullptr;
     }
-    other.last_reads = nullptr;
     other.last_read_count = 0;
-}
-
-AccessState ::~AccessState() {
-    ClearReadStates();  // free allocated memory for multi-read access state
 }
 
 VkPipelineStageFlags2 AccessState::GetReadBarriers(SyncAccessIndex access_index) const {
@@ -762,7 +772,11 @@ bool AccessState::IsWriteBarrierHazard(QueueId queue_id, VkPipelineStageFlags2 s
 // As ReadStates must be unique by stage, this is as good a sort as needed
 bool operator<(const ReadState& lhs, const ReadState& rhs) { return lhs.stage < rhs.stage; }
 
-void AccessState::Normalize() { std::sort(last_reads, last_reads + last_read_count); }
+void AccessState::Normalize() {
+    if (last_read_count > 1) {
+        std::sort(reads_storage_.multi, reads_storage_.multi + last_read_count);
+    }
+}
 
 void AccessState::GatherReferencedTags(ResourceUsageTagSet& used) const {
     if (last_write.has_value()) {
