@@ -58,7 +58,7 @@ struct ApplyMarkupFunctor {
         if (!layout_transition) {
             return pos_hint;
         }
-        auto inserted = accesses->Insert(pos_hint, range, AccessState::DefaultAccessState());
+        auto inserted = accesses->InsertBefore(pos_hint, range, AccessState::DefaultAccessState());
         return inserted;
     }
     void operator()(AccessState& access) const {}
@@ -77,11 +77,6 @@ struct CollectBarriersFunctor {
           layout_transition_handle_index(layout_transition_handle_index),
           pending_barriers(pending_barriers) {}
 
-    using Iterator = AccessMap::iterator;
-    Iterator Infill(AccessMap* accesses, const Iterator& pos_hint, const AccessRange& range) const {
-        assert(!layout_transition);  // MarkupFunctor infills gaps for layout transtion, so we should never get here in that case
-        return pos_hint;
-    }
     void operator()(AccessState& access_state) const;
 
     const AccessContext& access_context;
@@ -278,6 +273,14 @@ class AccessContext {
     template <typename Action, typename RangeGen>
     void UpdateMemoryAccessState(const Action& action, RangeGen& range_gen);
 
+    // Visit existing entries covered by pre-marked ranges without inserting or splitting.
+    // Safe to call while raw AccessState* pointers are held (e.g. in PendingBarriers).
+    template <typename Action>
+    void VisitMemoryAccessState(const Action& action, const AccessRange& range);
+
+    template <typename Action, typename RangeGen>
+    void VisitMemoryAccessState(const Action& action, RangeGen& range_gen);
+
     void RegisterGlobalBarrier(const SyncBarrier& barrier, QueueId queue_id);
     void ApplyGlobalBarriers(AccessState& access_state) const;
     uint32_t GetGlobalBarrierCount() const { return (uint32_t)global_barriers_.size(); }
@@ -384,9 +387,12 @@ class AccessContext {
     HazardResult DetectAsyncHazard(const Detector& detector, ImageRangeGen& range_gen, ResourceUsageTag async_tag,
                                    QueueId async_queue_id) const;
 
+    template <typename Action>
+    void VisitExistingAccessStates(const Action& action, AccessMap::iterator& pos, const AccessRange& range);
+
     template <typename Detector>
     HazardResult DetectHazardOneRange(Detector& detector, bool detect_prev, AccessMap::const_iterator& pos,
-                                      const AccessMap::const_iterator& the_end, const AccessRange& range) const;
+                                      const AccessRange& range) const;
     template <typename Detector>
     HazardResult DetectPreviousHazard(Detector& detector, const AccessRange& range) const;
 
@@ -437,24 +443,23 @@ class AccessContext {
 // Action must expose layout_transition so missing spans can be filled before a transition
 template <typename Action>
 struct ActionToOpsAdapter {
-    void infill(AccessMap& accesses, const AccessMap::iterator& pos, const AccessRange& infill_range) const {
+    AccessMap::iterator infill(AccessMap& accesses, const AccessMap::iterator& pos, const AccessRange& infill_range) const {
         AccessMap::iterator infill = action.Infill(&accesses, pos, infill_range);
 
-        // Need to apply the action to the Infill.
-        // InfillUpdateRange expects ops.infill to be completely done with the infill_range,
-        // where as Action::Infill assumes the caller will apply the action() logic to the infill_range
-        for (; infill != pos; ++infill) {
-            assert(infill != accesses.end());
+        // Apply the action to any entries inserted within infill_range, and return the iterator after infill_range.
+        while (infill.Valid() && infill.Begin() < infill_range.end) {
             update(infill);
+            ++infill;
         }
+        return infill;
     }
     void update(const AccessMap::iterator& pos) const {
-        AccessEntry& entry = pos->second;
+        AccessEntry& entry = pos.Entry();
         if (action.layout_transition && entry.HasAbsentOutsideSpans()) {
             // The transition writes to the absent outside spans as it does to map gaps
             entry.access_state.Assign(AccessState::DefaultAccessState());
             entry.strided_access->has_outside_state = true;
-            entry.TryCollapseStridedAccess(pos->first);
+            entry.TryCollapseStridedAccess(pos.Range());
         }
         entry.VisitStates([&](AccessState& state) { action(state); });
     }
@@ -483,13 +488,53 @@ void AccessContext::UpdateMemoryAccessState(const Action& action, RangeGen& rang
     }
 }
 
+template <typename Action>
+void AccessContext::VisitExistingAccessStates(const Action& action, AccessMap::iterator& pos, const AccessRange& range) {
+    assert(range.non_empty());
+    if (pos.Valid() && pos.Range().strictly_less(range)) {
+        ++pos;
+        if (pos.Valid() && pos.Range().strictly_less(range)) {
+            pos = access_state_map_.LowerBound(range.begin);
+        }
+    }
+    assert(pos == access_state_map_.LowerBound(range.begin));
+    while (pos.Valid() && pos.Begin() < range.end) {
+        assert(pos.Begin() >= range.begin && pos.End() <= range.end);
+        AccessEntry& entry = pos.Entry();
+        assert(!action.layout_transition || !entry.HasAbsentOutsideSpans());
+        entry.VisitStates([&](AccessState& state) { action(state); });
+        ++pos;
+    }
+}
+
+template <typename Action>
+void AccessContext::VisitMemoryAccessState(const Action& action, const AccessRange& range) {
+    assert(range.valid());
+    if (range.empty()) {
+        return;
+    }
+    auto pos = access_state_map_.LowerBound(range.begin);
+    VisitExistingAccessStates(action, pos, range);
+}
+
+template <typename Action, typename RangeGen>
+void AccessContext::VisitMemoryAccessState(const Action& action, RangeGen& range_gen) {
+    if (range_gen->empty()) {
+        return;
+    }
+    auto pos = access_state_map_.LowerBound(range_gen->begin);
+    for (; range_gen->non_empty(); ++range_gen) {
+        VisitExistingAccessStates(action, pos, *range_gen);
+    }
+}
+
 template <typename Predicate>
 void AccessContext::EraseIf(Predicate&& pred) {
-    auto pos = access_state_map_.begin();
-    while (pos != access_state_map_.end()) {
-        AccessEntry& entry = pos->second;
+    auto pos = access_state_map_.First();
+    while (pos.Valid()) {
+        AccessEntry& entry = pos.Entry();
         if (!entry.strided_access) {
-            pos = pred(entry.access_state) ? access_state_map_.Erase(pos) : std::next(pos);
+            pos = pred(entry.access_state) ? access_state_map_.Erase(pos) : ++pos;
             continue;
         }
 
@@ -506,12 +551,12 @@ void AccessContext::EraseIf(Predicate&& pred) {
         } else {
             // The predicate kept the outside state and selected the inside state for removal.
             // Convert to regular entries and erase the inside spans without calling the predicate again
-            const AccessRange bounds = pos->first;
+            const AccessRange bounds = pos.Range();
             const StridedRange strided_range = strided_access.range;
             access_state_map_.ConvertToRegularEntries(bounds);
             pos = access_state_map_.LowerBound(bounds.begin);
-            while (pos != access_state_map_.end() && pos->first.begin < bounds.end) {
-                pos = strided_range.Covers(pos->first) ? access_state_map_.Erase(pos) : std::next(pos);
+            while (pos.Valid() && pos.Begin() < bounds.end) {
+                pos = strided_range.Covers(pos.Range()) ? access_state_map_.Erase(pos) : ++pos;
             }
         }
     }

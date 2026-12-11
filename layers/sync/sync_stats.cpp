@@ -110,16 +110,16 @@ void AccessContextStats::UpdateMax(const AccessContextStats& cur_stats) {
 void UpdateAccessMapStats(const AccessMap& access_map, AccessContextStats& stats) {
     stats.access_contexts += 1;
     stats.map_entries += static_cast<uint32_t>(access_map.Size());
-    for (const auto& entry : access_map) {
-        if (entry.second.strided_access) {
+    access_map.ForEach([&stats](AccessRange, const AccessEntry& entry) {
+        if (entry.strided_access) {
             ++stats.strided_entries;
             stats.strided_allocation_size += sizeof(AccessEntry::StridedAccess);
         }
-        entry.second.VisitStates([&stats](const AccessState& access_state) {
+        entry.VisitStates([&stats](const AccessState& access_state) {
             ++stats.access_states;
             access_state.UpdateStats(stats);
         });
-    }
+    });
 }
 
 void AccessStats::Update(SyncValidator& validator) {

@@ -1065,7 +1065,7 @@ void RenderPassAccessContext::RecordEndRenderPass(AccessContext& external_contex
                 const BarrierScope barrier_scope(barrier, queue_id);
                 CollectBarriersFunctor collect_barriers(external_context, barrier_scope, barrier, true, vvl::kNoIndex32,
                                                         pending_barriers);
-                external_context.UpdateMemoryAccessState(collect_barriers, range_gen);
+                external_context.VisitMemoryAccessState(collect_barriers, range_gen);
             }
         } else {
             // Unused attachments still transition from initialLayout to finalLayout, but no subpass
@@ -1073,7 +1073,7 @@ void RenderPassAccessContext::RecordEndRenderPass(AccessContext& external_contex
             const SyncBarrier empty_barrier;
             CollectBarriersFunctor collect_barriers(external_context, BarrierScope(empty_barrier, queue_id), empty_barrier, true,
                                                     vvl::kNoIndex32, pending_barriers);
-            external_context.UpdateMemoryAccessState(collect_barriers, range_gen);
+            external_context.VisitMemoryAccessState(collect_barriers, range_gen);
         }
         SyncFlags flags = 0;
         if (transition.src_subpass != VK_SUBPASS_EXTERNAL &&

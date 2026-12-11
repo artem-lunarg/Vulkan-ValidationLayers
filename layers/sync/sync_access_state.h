@@ -20,6 +20,7 @@
 #include "sync/sync_barrier.h"
 #include "containers/span.h"
 #include <cstring>  // memcpy
+#include <new>
 #include <optional>
 
 namespace syncval {
@@ -304,9 +305,31 @@ struct PendingBarriers {
 
 class AccessState {
   public:
-    ~AccessState();
-    AccessState(const AccessState& other);
-    AccessState(AccessState&& other);
+    ~AccessState() {
+        if (last_read_count > 1) {
+            FreeMultiReads();
+        }
+    }
+    AccessState(const AccessState& other) {
+        CopySimpleMembers(other);
+        if (other.last_read_count == 1) {
+            ::new (static_cast<void*>(&reads_storage_.single)) ReadState(other.reads_storage_.single);
+            last_read_count = 1;
+        } else if (other.last_read_count > 1) {
+            CopyMultiReads(other);
+        }
+    }
+    AccessState(AccessState&& other) noexcept {
+        CopySimpleMembers(other);
+        last_read_count = other.last_read_count;
+        if (last_read_count == 1) {
+            ::new (static_cast<void*>(&reads_storage_.single)) ReadState(other.reads_storage_.single);
+        } else if (last_read_count > 1) {
+            reads_storage_.multi = other.reads_storage_.multi;
+            other.reads_storage_.multi = nullptr;
+        }
+        other.last_read_count = 0;
+    }
 
     // Use explicit default construction and assignment to control all places where this happens
     static AccessState DefaultAccessState() { return {}; }
@@ -375,9 +398,11 @@ class AccessState {
                                 (input_attachment_read == rhs.input_attachment_read) && (last_write == rhs.last_write);
 
         bool read_same = (last_read_stages == rhs.last_read_stages) && (last_read_count == rhs.last_read_count);
-        if (read_same) {
+        if (read_same && last_read_count > 0) {
+            const ReadState* lhs_reads = ReadsPtr();
+            const ReadState* rhs_reads = rhs.ReadsPtr();
             for (uint32_t i = 0; i < last_read_count; i++) {
-                read_same = read_same && (last_reads[i] == rhs.last_reads[i]);
+                read_same = read_same && (lhs_reads[i] == rhs_reads[i]);
             }
         }
 
@@ -396,7 +421,15 @@ class AccessState {
 
   private:
     AccessState() = default;  // not accessible, use DefaultAccessState instead
-    void CopySimpleMembers(const AccessState& other);
+    void CopySimpleMembers(const AccessState& other) noexcept {
+        next_global_barrier_index = other.next_global_barrier_index;
+        last_write = other.last_write;
+        last_read_stages = other.last_read_stages;
+        read_execution_barriers = other.read_execution_barriers;
+        input_attachment_read = other.input_attachment_read;
+    }
+    void CopyMultiReads(const AccessState& other);
+    void FreeMultiReads() noexcept;
     bool IsRAWHazard(const SyncAccessInfo& usage_info) const;
 
     bool IsReadHazard(VkPipelineStageFlags2 stage_mask, const ReadState& read_access) const {
@@ -406,8 +439,20 @@ class AccessState {
                                            AttachmentAccessType attachment_access_type) const;
 
     bool HasReads() const { return last_read_count != 0; }
-    vvl::span<ReadState> GetReads() { return vvl::make_span(last_reads, last_read_count); }
-    vvl::span<ReadState> GetReads() const { return vvl::make_span(last_reads, last_read_count); }
+    ReadState* ReadsPtr() {
+        if (last_read_count == 0) {
+            return nullptr;
+        }
+        return (last_read_count == 1) ? &reads_storage_.single : reads_storage_.multi;
+    }
+    const ReadState* ReadsPtr() const {
+        if (last_read_count == 0) {
+            return nullptr;
+        }
+        return (last_read_count == 1) ? &reads_storage_.single : reads_storage_.multi;
+    }
+    vvl::span<ReadState> GetReads() { return vvl::make_span(ReadsPtr(), last_read_count); }
+    vvl::span<const ReadState> GetReads() const { return vvl::make_span(ReadsPtr(), last_read_count); }
     void AddRead(const ReadState& read);
     void MergeReads(const AccessState& other);
     void ClearReadStates();
@@ -420,23 +465,27 @@ class AccessState {
     uint32_t next_global_barrier_index = 0;
 
   private:
+    union ReadStorage {
+        ReadState single;
+        ReadState* multi;
+        ReadStorage() noexcept : multi(nullptr) {}
+    };
+
     // The most recent write.
     // NOTE: For reads, each must be "safe" relative to its prior write, so we need
     // only to save the most recent write operation, since anything *transitively*
     // unsafe would already be included.
     std::optional<WriteState> last_write;
 
-    uint32_t last_read_count = 0;
-
-    // Points to the last_read_count read states
-    ReadState* last_reads = nullptr;
-
-    // The common case is a single read. In that case, last_reads points to this object
-    // and last_read_count is 1.
-    ReadState single_last_read;
+    // Inline storage for the common single-read case (last_read_count == 1),
+    // or a heap-allocated array of last_read_count ReadStates when last_read_count > 1.
+    // Using a union instead of a self-referential pointer saves 8 bytes per entry.
+    ReadStorage reads_storage_;
 
     VkPipelineStageFlags2 last_read_stages = VK_PIPELINE_STAGE_2_NONE;
     VkPipelineStageFlags2 read_execution_barriers = VK_PIPELINE_STAGE_2_NONE;
+
+    uint32_t last_read_count = 0;
 
     // TODO Input Attachment cleanup for multiple reads in a given stage
     // Tracks whether the fragment shader read is input attachment read

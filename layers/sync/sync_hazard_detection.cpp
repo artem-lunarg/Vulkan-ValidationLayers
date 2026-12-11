@@ -36,7 +36,6 @@ bool ForEachEntryInRangesUntil(const AccessMap& map, ImageRangeGen& range_gen, A
     using RangeType = ImageRangeGen::RangeType;
     using IndexType = RangeType::index_type;
     auto pos = map.LowerBound((*range_gen).begin);
-    const auto end = map.end();
     const auto strided_range = range_gen.GetStridedRange();
     IndexType skip_limit = 0;
     for (; range_gen->non_empty(); ++range_gen) {
@@ -49,25 +48,25 @@ bool ForEachEntryInRangesUntil(const AccessMap& map, ImageRangeGen& range_gen, A
         }
 
         // Advance pos to the first entry that can intersect range
-        if (pos != end && pos->first.strictly_less(range)) {
+        if (pos.Valid() && pos.Range().strictly_less(range)) {
             ++pos;
-            if (pos != end && pos->first.strictly_less(range)) {
+            if (pos.Valid() && pos.Range().strictly_less(range)) {
                 pos = map.LowerBound(range.begin);
             }
             assert(pos == map.LowerBound(range.begin));
         }
 
-        if (action(range, end, pos)) {
+        if (action(range, pos)) {
             return true;
         }
 
         // The retained entry may cover later generated ranges too
         skip_limit = 0;
-        if (pos != end && range.end > pos->first.begin) {
+        if (pos.Valid() && range.end > pos.Begin()) {
             const bool visit_once =
-                !pos->second.strided_access || (strided_range && pos->second.IsStridedRangeCompatible(*strided_range));
+                !pos.Entry().strided_access || (strided_range && pos.Entry().IsStridedRangeCompatible(*strided_range));
             if (visit_once) {
-                skip_limit = pos->first.end;
+                skip_limit = pos.End();
             }
         }
     }
@@ -195,8 +194,7 @@ class EventBarrierHazardDetector {
           event_scope_(event_scope),
           scope_queue_id_(queue_id),
           scope_tag_(scope_tag),
-          scope_pos_(event_scope.begin()),
-          scope_end_(event_scope.end()) {}
+          scope_pos_(event_scope.First()) {}
 
     HazardResult Detect(AccessRange range, const AccessState& access) {
         // Piece together event-scope coverage of the supplied range
@@ -234,15 +232,14 @@ class EventBarrierHazardDetector {
     }
 
   private:
-    bool ScopeInvalid() const { return scope_pos_ == scope_end_; }
-    bool ScopeValid() const { return !ScopeInvalid(); }
+    bool ScopeInvalid() const { return !scope_pos_.Valid(); }
+    bool ScopeValid() const { return scope_pos_.Valid(); }
     void ScopeSeek(const AccessRange& range) { scope_pos_ = event_scope_.LowerBound(range.begin); }
 
-    // Hiding away the std::pair grunge...
-    ResourceAddress ScopeBegin() const { return scope_pos_->first.begin; }
-    ResourceAddress ScopeEnd() const { return scope_pos_->first.end; }
-    const AccessRange& ScopeRange() const { return scope_pos_->first; }
-    const AccessState& ScopeState() const { return scope_pos_->second.access_state; }
+    ResourceAddress ScopeBegin() const { return scope_pos_.Begin(); }
+    ResourceAddress ScopeEnd() const { return scope_pos_.End(); }
+    AccessRange ScopeRange() const { return scope_pos_.Range(); }
+    const AccessState& ScopeState() const { return scope_pos_.Entry().access_state; }
 
     bool AdvanceScope(const AccessRange& range) {
         // Note: non_empty is (valid && !empty), so don't change !non_empty to empty...
@@ -263,7 +260,6 @@ class EventBarrierHazardDetector {
     QueueId scope_queue_id_;
     const ResourceUsageTag scope_tag_;
     AccessContext::ScopeMap::const_iterator scope_pos_;
-    AccessContext::ScopeMap::const_iterator scope_end_;
 };
 
 HazardResult AccessContext::DetectHazard(const vvl::Buffer& buffer, SyncAccessIndex access_index, const AccessRange& range) const {
@@ -441,7 +437,7 @@ HazardResult AccessContext::DetectHazardRange(Detector& detector, const AccessRa
     }
     const bool detect_prev = (options & DetectOptions::kDetectPrevious) != 0 && !subpass_barriers_.empty();
     auto pos = access_state_map_.LowerBound(range.begin);
-    hazard = DetectHazardOneRange(detector, detect_prev, pos, access_state_map_.end(), range);
+    hazard = DetectHazardOneRange(detector, detect_prev, pos, range);
     return hazard;
 }
 
@@ -463,8 +459,8 @@ HazardResult AccessContext::DetectHazardGeneratedRangeGen(Detector& detector, Im
     const bool detect_prev = (options & DetectOptions::kDetectPrevious) != 0 && !subpass_barriers_.empty();
     using ConstIterator = AccessMap::const_iterator;
     auto do_detect_hazard_range = [this, &detector, &hazard, detect_prev](const ImageRangeGen::RangeType& range,
-                                                                          const ConstIterator& end, ConstIterator& pos) {
-        hazard = DetectHazardOneRange(detector, detect_prev, pos, end, range);
+                                                                          ConstIterator& pos) {
+        hazard = DetectHazardOneRange(detector, detect_prev, pos, range);
         return hazard.IsHazard();
     };
     ForEachEntryInRangesUntil(access_state_map_, range_gen, do_detect_hazard_range);
@@ -486,8 +482,8 @@ HazardResult AccessContext::DetectAsyncHazard(const Detector& detector, const Ac
         return true;
     };
     auto pos = access_state_map_.LowerBound(range.begin);
-    while (pos != access_state_map_.end() && pos->first.begin < range.end) {
-        if (pos->second.VisitSpans(pos->first & range, detect_span)) {
+    while (pos.Valid() && pos.Begin() < range.end) {
+        if (pos.Entry().VisitSpans(pos.Range() & range, detect_span)) {
             break;
         }
         ++pos;
@@ -505,13 +501,13 @@ HazardResult AccessContext::DetectAsyncHazard(const Detector& detector, ImageRan
         hazard = detector.DetectAsync(*state, async_tag, async_queue_id);
         return hazard.IsHazard();
     };
-    auto do_async_hazard_check = [&](const ImageRangeGen::RangeType& range, const ConstIterator& end, ConstIterator& pos) {
-        while (pos != end && pos->first.begin < range.end) {
-            if (pos->second.VisitStates(pos->first & range, detect_span)) {
+    auto do_async_hazard_check = [&](const ImageRangeGen::RangeType& range, ConstIterator& pos) {
+        while (pos.Valid() && pos.Begin() < range.end) {
+            if (pos.Entry().VisitStates(pos.Range() & range, detect_span)) {
                 return true;
             }
             // Retain an entry that extends beyond range for later generated ranges
-            if (pos->first.end > range.end) {
+            if (pos.End() > range.end) {
                 break;
             }
             ++pos;
@@ -524,7 +520,7 @@ HazardResult AccessContext::DetectAsyncHazard(const Detector& detector, ImageRan
 
 template <typename Detector>
 HazardResult AccessContext::DetectHazardOneRange(Detector& detector, bool detect_prev, AccessMap::const_iterator& pos,
-                                                 const AccessMap::const_iterator& the_end, const AccessRange& range) const {
+                                                 const AccessRange& range) const {
     HazardResult hazard;
     AccessRange gap = {range.begin, range.begin};
     constexpr bool event_barrier = std::is_same_v<Detector, EventBarrierHazardDetector>;
@@ -537,50 +533,51 @@ HazardResult AccessContext::DetectHazardOneRange(Detector& detector, bool detect
         }
         return hazard.IsHazard();
     };
-    while (pos != the_end && pos->first.begin < range.end) {
+    while (pos.Valid() && pos.Begin() < range.end) {
+        const AccessRange entry_range = pos.Range();
         if (detect_prev) {
-            gap.end = pos->first.begin;  // We know this begin is < range.end
+            gap.end = entry_range.begin;  // We know this begin is < range.end
             if (gap.non_empty()) {
                 hazard = DetectPreviousHazard(detector, gap);
                 if (hazard.IsHazard()) return hazard;
             }
             // Set up for the next gap.  If pos..end is >= range.end, loop will exit, and trailing gap will be empty
-            gap.begin = pos->first.end;
+            gap.begin = entry_range.end;
         }
-        const auto& entry = pos->second;
+        const auto& entry = pos.Entry();
 
         // Absent outside spans take their state from the previous contexts
         const bool gaps_from_previous = detect_prev && entry.HasAbsentOutsideSpans();
 
         // When the range covers the entry, resolve it once instead of one descent per gap
-        const bool resolve_entry = !event_barrier && gaps_from_previous && range.includes(pos->first);
+        const bool resolve_entry = !event_barrier && gaps_from_previous && range.includes(entry_range);
 
         // Event barriers check every span.
         // Gaps from the previous contexts are resolved one span at a time
         const bool all_spans = event_barrier || gaps_from_previous;
 
         if (!entry.strided_access) {
-            hazard = detector.Detect(pos->first, entry.access_state);
+            hazard = detector.Detect(entry_range, entry.access_state);
         } else if (resolve_entry) {
             // Import previous contexts over the entry's range, then overwrite with the entry's segments
             AccessContext combined_context;
-            ResolveSubpassDependencies(pos->first, combined_context, false);
-            combined_context.ResolveAccessState(pos->first, entry, true);
+            ResolveSubpassDependencies(entry_range, combined_context, false);
+            combined_context.ResolveAccessState(entry_range, entry, true);
 
             const AccessMap& combined_map = combined_context.access_state_map_;
-            auto combined_pos = combined_map.begin();
-            hazard = DetectHazardOneRange(detector, false, combined_pos, combined_map.end(), pos->first);
+            auto combined_pos = combined_map.First();
+            hazard = DetectHazardOneRange(detector, false, combined_pos, entry_range);
         } else if (all_spans) {
-            entry.VisitSpans(pos->first & range, detect_span);
+            entry.VisitSpans(entry_range & range, detect_span);
         } else {
-            entry.VisitStates(pos->first & range, detect_span);
+            entry.VisitStates(entry_range & range, detect_span);
         }
 
         if (hazard.IsHazard()) {
             return hazard;
         }
         // Retain an entry that extends beyond range for later generated ranges
-        if (pos->first.end > range.end) {
+        if (entry_range.end > range.end) {
             break;
         }
         ++pos;
@@ -605,8 +602,8 @@ HazardResult AccessContext::DetectPreviousHazard(Detector& detector, const Acces
     ResolveSubpassDependencies(range, descent_context, false);
 
     const AccessMap& descent_map = descent_context.access_state_map_;
-    auto prev = descent_map.begin();
-    return DetectHazardOneRange(detector, false, prev, descent_map.end(), range);
+    auto prev = descent_map.First();
+    return DetectHazardOneRange(detector, false, prev, range);
 }
 
 }  // namespace syncval

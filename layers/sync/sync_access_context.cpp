@@ -99,13 +99,13 @@ void AccessContext::RegisterGlobalBarrier(const SyncBarrier& barrier, QueueId qu
     if (def_index == global_barrier_def_count_) {
         // Flush global barriers if all def slots are in use
         if (global_barrier_def_count_ == kMaxGlobalBarrierDefCount) {
-            for (auto& [_, access] : access_state_map_) {
+            access_state_map_.ForEach([&](AccessRange, AccessEntry& access) {
                 access.VisitStates([&](AccessState& state) {
                     ApplyGlobalBarriers(state);
                     // The barrier list will be cleared by ResetGlobalBarriers below
                     state.next_global_barrier_index = 0;
                 });
-            }
+            });
             ResetGlobalBarriers();
             def_index = 0;
         }
@@ -184,27 +184,27 @@ void AccessContext::ResetGlobalBarriers() {
 }
 
 void AccessContext::Trim() {
-    for (auto& [range, access] : access_state_map_) {
+    access_state_map_.ForEach([](AccessRange range, AccessEntry& access) {
         access.VisitStates([](AccessState& state) { state.Normalize(); });
         access.TryCollapseStridedAccess(range);
-    }
+    });
     Consolidate(access_state_map_);
 }
 
 void AccessContext::AddReferencedTags(ResourceUsageTagSet& used) const {
-    for (const auto& [range, access] : access_state_map_) {
+    access_state_map_.ForEach([&](AccessRange, const AccessEntry& access) {
         access.VisitStates([&](const AccessState& state) { state.GatherReferencedTags(used); });
-    }
+    });
 }
 
 void AccessContext::EraseContainedEntries(const AccessRange& range) {
     auto pos = access_state_map_.LowerBound(range.begin);
-    while (pos != access_state_map_.end() && pos->first.begin < range.end) {
-        if (range.includes(pos->first)) {
+    while (pos.Valid() && pos.Begin() < range.end) {
+        if (range.includes(pos.Range())) {
             pos = access_state_map_.Erase(pos);
-        } else if (pos->second.strided_access) {
+        } else if (pos.Entry().strided_access) {
             // Convert to regular entries to erase spans fully contained in range
-            const AccessRange bounds = pos->first;
+            const AccessRange bounds = pos.Range();
             access_state_map_.ConvertToRegularEntries(bounds);
             pos = access_state_map_.LowerBound(bounds.begin);
         } else {
@@ -259,9 +259,9 @@ void AccessContext::ResolveAccessRange(const AccessRange& range, const AccessSta
         return;
     }
     auto pos = access_state_map_.LowerBound(range.begin);
-    for (; pos != access_state_map_.end() && pos->first.begin < range.end; ++pos) {
-        const AccessRange src_range = pos->first & range;
-        AccessEntry src(pos->second);
+    for (; pos.Valid() && pos.Begin() < range.end; ++pos) {
+        const AccessRange src_range = pos.Range() & range;
+        AccessEntry src(pos.Entry());
         src.TryCollapseStridedAccess(src_range);
         src.VisitStates([&](AccessState& state) {
             ApplyGlobalBarriers(state);
@@ -295,17 +295,16 @@ void AccessContext::ResolveAccessRangeRecursePrev(const AccessRange& range, cons
     auto pos = access_state_map_.LowerBound(range.begin);
     ResourceAddress begin = range.begin;
     while (begin < range.end) {
-        const bool pos_at_end = (pos == access_state_map_.end());
-        const bool is_gap = pos_at_end || begin < pos->first.begin;
+        const bool is_gap = !pos.Valid() || begin < pos.Begin();
         if (is_gap) {
-            const ResourceAddress end = pos_at_end ? range.end : std::min(range.end, pos->first.begin);
+            const ResourceAddress end = !pos.Valid() ? range.end : std::min(range.end, pos.Begin());
             ResolveGapsRecursePrev({begin, end}, resolve_context, infill, barrier_action);
             begin = end;
             continue;
         }
 
-        const AccessRange src_range(begin, std::min(range.end, pos->first.end));
-        const AccessEntry& src_entry = pos->second;
+        const AccessRange src_range(begin, std::min(range.end, pos.End()));
+        const AccessEntry& src_entry = pos.Entry();
 
         if (src_entry.HasAbsentOutsideSpans() && !subpass_barriers_.empty()) {
             AccessEntry src(src_entry);
@@ -316,11 +315,11 @@ void AccessContext::ResolveAccessRangeRecursePrev(const AccessRange& range, cons
             ResolveSubpassDependencies(src_range, combined_context, false, &barrier_action);
             combined_context.ResolveAccessState(src_range, src, true);
 
-            for (auto& [bounds, entry] : combined_context.access_state_map_) {
+            combined_context.access_state_map_.ForEach([&](AccessRange bounds, AccessEntry& entry) {
                 entry.VisitStates(
                     [&](AccessState& state) { state.next_global_barrier_index = resolve_context.GetGlobalBarrierCount(); });
                 resolve_context.ResolveAccessState(bounds, entry);
-            }
+            });
             if (infill) {
                 // Spans with neither source nor previous state
                 AccessState access_state = AccessState::DefaultAccessState();
@@ -348,14 +347,13 @@ void AccessContext::ResolveAccessState(const AccessRange& range, const AccessEnt
     auto pos = access_state_map_.LowerBound(range.begin);
     ResourceAddress begin = range.begin;
     while (begin < range.end) {
-        const bool pos_at_end = (pos == access_state_map_.end());
-        const bool is_gap = pos_at_end || begin < pos->first.begin;
+        const bool is_gap = !pos.Valid() || begin < pos.Begin();
 
         ResourceAddress end;
         if (is_gap) {
-            end = pos_at_end ? range.end : std::min(range.end, pos->first.begin);
+            end = !pos.Valid() ? range.end : std::min(range.end, pos.Begin());
         } else {
-            end = std::min(range.end, pos->first.end);
+            end = std::min(range.end, pos.End());
         }
 
         const AccessRange current_range(begin, end);
@@ -377,13 +375,13 @@ void AccessContext::ResolveAccessState(const AccessRange& range, const AccessEnt
         }
 
         if (is_gap) {
-            pos = access_state_map_.Insert(pos, current_range, src);
+            pos = access_state_map_.InsertBefore(pos, current_range, src);
         } else {
             pos = Split(pos, access_state_map_, current_range);
 
             // An entry can encode only one strided range.
             // Resolve different strided ranges as regular entries within current_range
-            AccessEntry& dst = pos->second;
+            AccessEntry& dst = pos.Entry();
             if (!src.IsStridedRangeCompatible(dst)) {
                 access_state_map_.ConvertToRegularEntries(current_range);
                 src.VisitSpans(current_range, [&](const AccessRange& span, const AccessState* state) {
@@ -436,77 +434,72 @@ AccessMap::iterator AccessContext::ResolveGapRecursePrev(const AccessRange& gap_
     // barrier's source scope). Update the index to skip application of the registered global barriers.
     access_state.next_global_barrier_index = GetGlobalBarrierCount();
 
-    return access_state_map_.InfillGap(pos_hint, gap_range, access_state);
+    return access_state_map_.InsertBefore(pos_hint, gap_range, access_state);
 }
 
 // Update memory access state over the given range.
 // This inserts new accesses for empty regions and updates existing accesses.
-// The passed pos must either be a lower bound (can be the end iterator) or be strictly less than the range.
+// The passed pos must either be a lower bound (or invalid) or be strictly less than the range.
 // Map entries that intersect range.begin or range.end are split at the intersection point.
 AccessMap::iterator AccessContext::DoUpdateAccessState(AccessMap::iterator pos, const AccessRange& range,
                                                        SyncAccessIndex access_index, const AttachmentAccess& attachment_access,
                                                        ResourceUsageTagEx tag_ex, SyncFlags flags, QueueId queue_id) {
     assert(range.non_empty());
     const SyncAccessInfo& access_info = GetAccessInfo(access_index);
+    const bool is_read = syncAccessReadMask[access_index];
 
-    const auto end = access_state_map_.end();
-    assert(pos == access_state_map_.LowerBound(range.begin) || pos->first.strictly_less(range));
+    assert(pos == access_state_map_.LowerBound(range.begin) || pos.Range().strictly_less(range));
 
-    if (pos != end && pos->first.strictly_less(range)) {
+    if (pos.Valid() && pos.Range().strictly_less(range)) {
         // pos is not a lower bound for the range (pos < range), but if the range is
         // monotonically increasing, the next map entry may be the lower bound
         ++pos;
 
         // If the new pos is not a lower bound, run the full search
-        if (pos != end && pos->first.strictly_less(range)) {
+        if (pos.Valid() && pos.Range().strictly_less(range)) {
             pos = access_state_map_.LowerBound(range.begin);
         }
     }
     assert(pos == access_state_map_.LowerBound(range.begin));
 
-    if (pos != end && range.begin > pos->first.begin) {
+    if (pos.Valid() && range.begin > pos.Begin()) {
         // Lower bound starts before the range.
         // Split the entry so that a new entry starts exactly at the range.begin
         pos = access_state_map_.Split(pos, range.begin);
         ++pos;
     }
 
-    // A write can make previously fragmented ranges identical. Merge those ranges now,
-    // so subsequent accesses (e.g. many draws) can visit less ranges during traversal
-    AccessMap::iterator merge_first = end;
-    AccessMap::iterator merge_last = end;
-    const auto finish_merge = [&]() {
-        if (merge_first != end && merge_first != merge_last) {
-            access_state_map_.Merge(merge_first, std::next(merge_last));
+    // A write replaces every updated entry with an identical state, so adjacent updated entries
+    // form a single contiguous mergeable run. Track it by begin address + count (safe across mutations).
+    ResourceAddress merge_begin = 0;
+    ResourceAddress merge_end = 0;
+    size_t merge_count = 0;
+    const auto finish_merge = [&]() -> AccessMap::iterator {
+        if (merge_count > 1) {
+            auto merged = access_state_map_.Merge(access_state_map_.LowerBound(merge_begin), merge_count);
+            ++merged;
+            merge_count = 0;
+            return merged;
         }
-    };
-    const auto track_updated_range = [&](AccessMap::iterator updated) {
-        if (syncAccessReadMask[access_index]) {
-            return;  // merge only during writes
-        }
-        if (merge_first != end && merge_last->first.end == updated->first.begin && merge_last->second.CanMerge(updated->second)) {
-            merge_last = updated;
-        } else {
-            finish_merge();
-            merge_first = merge_last = updated;
-        }
+        merge_count = 0;
+        return pos;
     };
 
-    AccessMap::index_type current_begin = range.begin;
+    ResourceAddress current_begin = range.begin;
     while (current_begin < range.end) {
-        if (pos == end || current_begin < pos->first.begin) {
-            const AccessRange gap_range(current_begin, pos == end ? range.end : std::min(range.end, pos->first.begin));
+        if (!pos.Valid() || current_begin < pos.Begin()) {
+            const AccessRange gap_range(current_begin, !pos.Valid() ? range.end : std::min(range.end, pos.Begin()));
             pos = ResolveGapRecursePrev(gap_range, pos);
         }
-        assert(pos != end && current_begin == pos->first.begin);
+        assert(pos.Valid() && current_begin == pos.Begin());
 
         // Restrict the update to the given range
-        if (pos->first.end > range.end) {
+        if (pos.End() > range.end) {
             pos = access_state_map_.Split(pos, range.end);
         }
 
-        AccessEntry& entry = pos->second;
-        if (!syncAccessReadMask[access_index]) {
+        AccessEntry& entry = pos.Entry();
+        if (!is_read) {
             // A write replaces the whole access state, including any strided accesses
             entry.strided_access.reset();
 
@@ -514,11 +507,24 @@ AccessMap::iterator AccessContext::DoUpdateAccessState(AccessMap::iterator pos, 
             entry.access_state.next_global_barrier_index = GetGlobalBarrierCount();
 
             entry.access_state.Update(access_info, attachment_access, tag_ex, flags, queue_id);
+
+            const AccessRange updated_range = pos.Range();
+            if (merge_count > 0 && merge_end == updated_range.begin) {
+                merge_end = updated_range.end;
+                ++merge_count;
+            } else {
+                if (merge_count > 1) {
+                    pos = finish_merge();
+                }
+                merge_begin = updated_range.begin;
+                merge_end = updated_range.end;
+                merge_count = 1;
+            }
         } else {  // Read access
             if (entry.HasAbsentOutsideSpans()) {
                 if (!subpass_barriers_.empty()) {
                     // Convert to regular entries so the gap path can import access state from previous contexts
-                    access_state_map_.ConvertToRegularEntries(pos->first);
+                    access_state_map_.ConvertToRegularEntries(pos.Range());
                     pos = access_state_map_.LowerBound(current_begin);
                     continue;
                 }
@@ -526,18 +532,19 @@ AccessMap::iterator AccessContext::DoUpdateAccessState(AccessMap::iterator pos, 
                 entry.access_state.Assign(AccessState::DefaultAccessState());
                 entry.access_state.next_global_barrier_index = GetGlobalBarrierCount();
                 entry.strided_access->has_outside_state = true;
-                entry.TryCollapseStridedAccess(pos->first);
+                entry.TryCollapseStridedAccess(pos.Range());
             }
             entry.VisitStates([&](AccessState& state) {
                 ApplyGlobalBarriers(state);
                 state.Update(access_info, attachment_access, tag_ex, flags, queue_id);
             });
         }
-        track_updated_range(pos);
-        current_begin = pos->first.end;
+        current_begin = pos.End();
         ++pos;
     }
-    finish_merge();
+    if (merge_count > 1) {
+        pos = finish_merge();
+    }
     return pos;
 }
 
@@ -547,7 +554,6 @@ bool AccessContext::TryUpdateStridedAccessState(const StridedRange& strided_rang
     const SyncAccessInfo& access_info = GetAccessInfo(access_index);
     const AccessRange bounds = strided_range.Bounds();
     const auto first = access_state_map_.LowerBound(bounds.begin);
-    const auto end = access_state_map_.end();
 
     const auto update = [&](AccessState& access_state) {
         if (syncAccessReadMask[access_index]) {
@@ -559,13 +565,13 @@ bool AccessContext::TryUpdateStridedAccessState(const StridedRange& strided_rang
     };
 
     size_t entries = 0;
-    for (auto pos = first; pos != end && pos->first.begin < bounds.end; ++pos) {
+    for (auto pos = first; pos.Valid() && pos.Begin() < bounds.end; ++pos) {
         // Heuristic: prefer regular updates when the entry count reaches the segment count
         if (++entries >= strided_range.count) {
             return false;
         }
         // A strided update requires existing strided ranges to match this one
-        if (!pos->second.IsStridedRangeCompatible(strided_range)) {
+        if (!pos.Entry().IsStridedRangeCompatible(strided_range)) {
             return false;
         }
     }
@@ -573,27 +579,27 @@ bool AccessContext::TryUpdateStridedAccessState(const StridedRange& strided_rang
     auto pos = first;
     ResourceAddress begin = bounds.begin;
     while (begin < bounds.end) {
-        if (pos == end || begin < pos->first.begin) {  // Process a gap in the access map
-            const ResourceAddress gap_end = (pos == end) ? bounds.end : std::min(bounds.end, pos->first.begin);
+        if (!pos.Valid() || begin < pos.Begin()) {  // Process a gap in the access map
+            const ResourceAddress gap_end = !pos.Valid() ? bounds.end : std::min(bounds.end, pos.Begin());
             const AccessRange gap_range(begin, gap_end);
             if (strided_range.Intersects(gap_range)) {
                 // Fill this gap, then keep only entries that intersect the segments
                 pos = ResolveGapRecursePrev(gap_range, pos);
-                assert(pos != end && gap_range.begin == pos->first.begin);
+                assert(pos.Valid() && gap_range.begin == pos.Begin());
 
-                while (pos != end && pos->first.begin < gap_range.end) {
-                    const AccessRange range = pos->first;
+                while (pos.Valid() && pos.Begin() < gap_range.end) {
+                    const AccessRange range = pos.Range();
                     if (!strided_range.Intersects(range)) {
                         // Preserve access map gaps outside the updated segments
                         pos = access_state_map_.Erase(pos);
                         continue;
                     }
-                    if (!pos->second.IsStridedRangeCompatible(strided_range)) {
+                    if (!pos.Entry().IsStridedRangeCompatible(strided_range)) {
                         access_state_map_.ConvertToRegularEntries(range);
                         pos = access_state_map_.LowerBound(range.begin);
                         continue;
                     }
-                    AccessEntry& entry = pos->second;
+                    AccessEntry& entry = pos.Entry();
                     if (entry.strided_access) {
                         // Preserve access map gaps outside the updated segments
                         entry.strided_access->has_outside_state = false;
@@ -607,19 +613,19 @@ bool AccessContext::TryUpdateStridedAccessState(const StridedRange& strided_rang
             }
             begin = gap_range.end;
         } else {  // Update only the spans covered by the strided range
-            const AccessRange range = pos->first & bounds;
+            const AccessRange range = pos.Range() & bounds;
             if (strided_range.Intersects(range)) {
-                if (!pos->second.strided_access) {
+                if (!pos.Entry().strided_access) {
                     pos = Split(pos, access_state_map_, range);
-                    AccessEntry& entry = pos->second;
-                    if (!strided_range.Covers(pos->first)) {
+                    AccessEntry& entry = pos.Entry();
+                    if (!strided_range.Covers(pos.Range())) {
                         entry.strided_access =
                             std::make_unique<AccessEntry::StridedAccess>(strided_range, entry.access_state, true);
                     }
                 }
-                update(pos->second.GetInsideAccessState());
+                update(pos.Entry().GetInsideAccessState());
             }
-            begin = pos->first.end;
+            begin = pos.End();
             ++pos;
         }
     }
