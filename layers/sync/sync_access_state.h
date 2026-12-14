@@ -138,6 +138,8 @@ enum class AttachmentAccessType : uint8_t {
     StoreOp,
     ResolveRead,
     ResolveWrite,
+    PixelInterlock,
+    PixelInterlockWritesOnly,  // Untouched texels may still need a memory dependency before a read
 };
 
 struct AttachmentAccess {
@@ -150,6 +152,19 @@ struct AttachmentAccess {
     uint32_t subpass = vvl::kNoIndex32;
 
     static AttachmentAccess NonAttachment() { return AttachmentAccess{}; }
+
+    bool IsPixelInterlock() const {
+        return type == AttachmentAccessType::PixelInterlock || type == AttachmentAccessType::PixelInterlockWritesOnly;
+    }
+
+    bool SharesPixelInterlock(const AttachmentAccess& other) const {
+        return IsPixelInterlock() && other.IsPixelInterlock() && render_pass_instance_id == other.render_pass_instance_id &&
+               subpass == other.subpass;
+    }
+
+    bool SamePixelInterlockState(const AttachmentAccess& other) const {
+        return (!IsPixelInterlock() && !other.IsPixelInterlock()) || (type == other.type && SharesPixelInterlock(other));
+    }
 };
 
 using QueueId = uint32_t;
@@ -183,7 +198,8 @@ struct ReadState {
     ResourceUsageTagEx TagEx() const { return {tag, handle_index}; }
     bool operator==(const ReadState& rhs) const {
         return (stage == rhs.stage) && (access_index == rhs.access_index) && (barriers == rhs.barriers) &&
-               (sync_stages == rhs.sync_stages) && (tag == rhs.tag) && (queue == rhs.queue);
+               (sync_stages == rhs.sync_stages) && (tag == rhs.tag) && (queue == rhs.queue) &&
+               attachment_access.SamePixelInterlockState(rhs.attachment_access);
     }
 
     bool IsReadBarrierHazard(QueueId barrier_queue, VkPipelineStageFlags2 src_exec_scope,
@@ -398,6 +414,7 @@ class AccessState {
     AccessState() = default;  // not accessible, use DefaultAccessState instead
     void CopySimpleMembers(const AccessState& other);
     bool IsRAWHazard(const SyncAccessInfo& usage_info) const;
+    bool NeedsWAWCheck() const;
 
     bool IsReadHazard(VkPipelineStageFlags2 stage_mask, const ReadState& read_access) const {
         return stage_mask != (stage_mask & read_access.barriers);

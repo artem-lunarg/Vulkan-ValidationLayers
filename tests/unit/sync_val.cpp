@@ -7932,3 +7932,85 @@ TEST_F(NegativeSyncVal, PartialRenderAreaStoreWrite) {
     m_errorMonitor->VerifyFound();
     m_command_buffer.End();
 }
+
+TEST_F(NegativeSyncVal, FragmentShaderPixelInterlockTransferHazards) {
+    TEST_DESCRIPTION("An execution barrier after interlocked draws does not make the storage image write available to transfers");
+    SetTargetApiVersion(VK_API_VERSION_1_3);
+    AddRequiredExtensions(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
+    AddRequiredFeature(vkt::Feature::fragmentShaderPixelInterlock);
+    AddRequiredFeature(vkt::Feature::fragmentStoresAndAtomics);
+    AddRequiredFeature(vkt::Feature::dynamicRendering);
+    RETURN_IF_SKIP(InitSyncVal());
+    InitDynamicRenderTarget();
+
+    vkt::Image image(*m_device, m_width, m_height, VK_FORMAT_R8G8B8A8_UNORM,
+                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    image.SetLayout(VK_IMAGE_LAYOUT_GENERAL);
+    vkt::ImageView view = image.CreateView();
+
+    const char* fs_write = R"glsl(
+        #version 450
+        #extension GL_ARB_fragment_shader_interlock : require
+        layout(pixel_interlock_ordered) in;
+        layout(binding = 0, rgba8) uniform coherent writeonly image2D img;
+        layout(location = 0) out vec4 color;
+        void main() {
+            color = vec4(1);
+            beginInvocationInterlockARB();
+            imageStore(img, ivec2(gl_FragCoord.xy), color);
+            endInvocationInterlockARB();
+        }
+    )glsl";
+    const char* fs_read = R"glsl(
+        #version 450
+        #extension GL_ARB_fragment_shader_interlock : require
+        layout(pixel_interlock_ordered) in;
+        layout(binding = 0, rgba8) uniform coherent readonly image2D img;
+        layout(location = 0) out vec4 color;
+        void main() {
+            beginInvocationInterlockARB();
+            color = imageLoad(img, ivec2(gl_FragCoord.xy));
+            endInvocationInterlockARB();
+        }
+    )glsl";
+
+    CreatePipelineHelper write_pipe(*this);
+    write_pipe.SetDynamicRendering({m_render_target_fmt});
+    write_pipe.ResetShaderInfo(kVertexDrawPassthroughGlsl, fs_write);
+    write_pipe.dsl_bindings_[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
+    write_pipe.CreateGraphicsPipeline();
+    write_pipe.descriptor_set_->WriteDescriptorImageInfo(0, view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                         VK_IMAGE_LAYOUT_GENERAL);
+    write_pipe.descriptor_set_->UpdateDescriptorSets();
+
+    CreatePipelineHelper read_pipe(*this);
+    read_pipe.SetDynamicRendering({m_render_target_fmt});
+    read_pipe.ResetShaderInfo(kVertexDrawPassthroughGlsl, fs_read);
+    read_pipe.gp_ci_.layout = write_pipe.pipeline_layout_;
+    read_pipe.CreateGraphicsPipeline();
+
+    vkt::Buffer readback(*m_device, m_width * m_height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    m_command_buffer.Begin();
+    m_command_buffer.BeginRenderingColor(GetDynamicRenderTarget(), GetRenderTargetArea());
+    vk::CmdBindDescriptorSets(m_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, write_pipe.pipeline_layout_, 0, 1,
+                              &write_pipe.descriptor_set_->set_, 0, nullptr);
+    vk::CmdBindPipeline(m_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, write_pipe);
+    vk::CmdDraw(m_command_buffer, 3, 1, 0, 0);
+    vk::CmdBindPipeline(m_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, read_pipe);
+    vk::CmdDraw(m_command_buffer, 3, 1, 0, 0);
+    m_command_buffer.EndRendering();
+    m_command_buffer.ExecutionBarrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = image.CreateInfo().extent;
+    m_errorMonitor->SetDesiredError("SYNC-HAZARD-READ-AFTER-WRITE");
+    vk::CmdCopyImageToBuffer(m_command_buffer, image, VK_IMAGE_LAYOUT_GENERAL, readback, 1, &copy);
+    m_errorMonitor->VerifyFound();
+
+    const VkImageSubresourceRange range = image.SubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT);
+    m_errorMonitor->SetDesiredError("SYNC-HAZARD-WRITE-AFTER-WRITE");
+    vk::CmdClearColorImage(m_command_buffer, image, VK_IMAGE_LAYOUT_GENERAL, &m_clear_color, 1, &range);
+    m_errorMonitor->VerifyFound();
+    m_command_buffer.End();
+}

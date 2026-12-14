@@ -479,6 +479,17 @@ const VkRect2D* CommandBufferContext::GetCurrentRenderArea() const {
     return nullptr;
 }
 
+static bool IsSingleLayerRendering(const vvl::CommandBuffer& cb) {
+    const auto& rp = cb.active_render_pass;
+    if (!rp || cb.GetViewMask() != 0) {
+        return false;
+    }
+    if (rp->UsesDynamicRendering()) {
+        return !rp->use_dynamic_rendering_inherited && rp->GetDynamicRenderingLayerCount() == 1;
+    }
+    return cb.active_framebuffer && cb.active_framebuffer->create_info.layers == 1;
+}
+
 DescriptorAccesses CommandBufferContext::CollectDescriptorAccesses(VkPipelineBindPoint pipelineBindPoint) const {
     if (!sync_state_.syncval_settings.shader_accesses_heuristic) {
         return {};
@@ -560,6 +571,9 @@ DescriptorAccesses CommandBufferContext::CollectDescriptorAccesses(VkPipelineBin
                         access.image_view = image_view;
                         access.image_layout = image_descriptor->GetImageLayout();
                         access.access_index = sync_index;
+                        access.pixel_interlocked = variable.is_pixel_interlocked &&
+                                                   stage_state.entrypoint->HasBuiltIn(spv::BuiltInFragCoord) &&
+                                                   IsSingleLayerRendering(*cb_state_);
                         result.image_accesses.emplace_back(std::move(access));
                         break;
                     }

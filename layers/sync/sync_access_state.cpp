@@ -37,23 +37,15 @@ HazardResult AccessState::DetectHazard(const SyncAccessInfo& usage_info) const {
             return HazardResult::HazardVsPriorWrite(this, usage_info, READ_AFTER_WRITE, *last_write);
         }
     } else {
-        // Write operation:
-        // Check for read operations more recent than last_write (as setting last_write clears reads, that would be *any*
-        // If reads exists -- test only against them because either:
-        //     * the reads were hazards, and we've reported the hazard, so just test the current write vs. the read operations
-        //     * the read weren't hazards, and thus if the write is safe w.r.t. the reads, no hazard vs. last_write is possible if
-        //       the current write happens after the reads, so just test the write against the reades
-        // Otherwise test against last_write
-        //
-        // Look for casus belli for WAR
+        // Check WAR before WAW
         if (HasReads()) {
             for (const auto& read_access : GetReads()) {
                 if (IsReadHazard(usage_stage, read_access)) {
                     return HazardResult::HazardVsPriorRead(this, usage_info, WRITE_AFTER_READ, read_access);
                 }
             }
-        } else if (last_write.has_value() && last_write->IsWriteHazard(usage_info)) {
-            // Write-After-Write check -- if we have a previous write to test against
+        }
+        if (NeedsWAWCheck() && last_write->IsWriteHazard(usage_info)) {
             return HazardResult::HazardVsPriorWrite(this, usage_info, WRITE_AFTER_WRITE, *last_write);
         }
     }
@@ -81,6 +73,10 @@ HazardResult AccessState::DetectHazard(const SyncAccessInfo& usage_info, const O
     if (IsRead(usage_info.access_index)) {
         bool is_raw_hazard = IsRAWHazard(usage_info);
         if (is_raw_hazard) {
+            if (last_write->queue == queue_id && last_write->attachment_access.type == AttachmentAccessType::PixelInterlock &&
+                attachment_access.SharesPixelInterlock(last_write->attachment_access)) {
+                return {};
+            }
             const bool access_is_input_attachment = (access_index == SYNC_FRAGMENT_SHADER_INPUT_ATTACHMENT_READ);
             const bool input_attachment_ordering = ordering.access_scope[SYNC_FRAGMENT_SHADER_INPUT_ATTACHMENT_READ];
 
@@ -142,17 +138,21 @@ HazardResult AccessState::DetectHazard(const SyncAccessInfo& usage_info, const O
         // If we're tracking any reads that aren't ordered against the current write, got to check 'em all.
         if ((ordered_stages & last_read_stages) != last_read_stages) {
             for (const auto& read_access : GetReads()) {
-                if (read_access.stage & ordered_stages) continue;  // but we can skip the ordered ones
+                if ((read_access.stage & ordered_stages) ||
+                    (read_access.queue == queue_id && attachment_access.SharesPixelInterlock(read_access.attachment_access))) {
+                    continue;
+                }
                 if (IsReadHazard(access_stage, read_access)) {
                     return HazardResult::HazardVsPriorRead(this, usage_info, WRITE_AFTER_READ, read_access);
                 }
             }
         }
-        return {};
     }
 
-    // Only check for WAW if there are no reads since last_write
-    if (last_write.has_value()) {
+    if (NeedsWAWCheck()) {
+        if (last_write->queue == queue_id && attachment_access.SharesPixelInterlock(last_write->attachment_access)) {
+            return {};
+        }
         // Check if it's two ordered write accesses
         const bool load_op_after_store_op = last_write->IsStoreOp() && attachment_access.type == AttachmentAccessType::LoadOp;
         const bool validate_load_op_after_store_op = detect_load_op_after_store_op_hazards && load_op_after_store_op;
@@ -209,8 +209,6 @@ HazardResult AccessState::DetectBarrierHazard(const SyncAccessInfo& usage_info, 
     // Only supporting image layout transitions for now
     assert(usage_info.access_index == SyncAccessIndex::SYNC_IMAGE_LAYOUT_TRANSITION);
 
-    // only test for WAW if there no intervening read operations.
-    // See DetectHazard(SyncStagetAccessIndex) above for more details.
     if (HasReads()) {
         // Look at the reads if any
         for (const auto& read_access : GetReads()) {
@@ -218,7 +216,8 @@ HazardResult AccessState::DetectBarrierHazard(const SyncAccessInfo& usage_info, 
                 return HazardResult::HazardVsPriorRead(this, usage_info, WRITE_AFTER_READ, read_access);
             }
         }
-    } else if (last_write.has_value() && IsWriteBarrierHazard(queue_id, src_exec_scope, src_access_scope)) {
+    }
+    if (NeedsWAWCheck() && IsWriteBarrierHazard(queue_id, src_exec_scope, src_access_scope)) {
         return HazardResult::HazardVsPriorWrite(this, usage_info, WRITE_AFTER_WRITE, *last_write);
     }
     return {};
@@ -234,8 +233,6 @@ HazardResult AccessState::DetectBarrierHazard(const SyncAccessInfo& usage_info, 
         // Any write after the event precludes the possibility of being in the first access scope for the layout transition
         return HazardResult::HazardVsPriorWrite(this, usage_info, WRITE_AFTER_WRITE, *last_write);
     } else {
-        // only test for WAW if there no intervening read operations.
-        // See DetectHazard(SyncStagetAccessIndex) above for more details.
         if (HasReads()) {
             // Look at the reads if any... if reads exist, they are either the reason the access is in the event
             // first scope, or they are a hazard.
@@ -265,13 +262,9 @@ HazardResult AccessState::DetectBarrierHazard(const SyncAccessInfo& usage_info, 
                 const ReadState& current_read = last_reads[scope_read_count];
                 return HazardResult::HazardVsPriorRead(this, usage_info, WRITE_AFTER_READ, current_read);
             }
-        } else if (last_write.has_value()) {
-            // if there are no reads, the write is either the reason the access is in the event scope... they are a hazard
-            // The write is in the first sync scope of the event (sync their aren't any reads to be the reason)
-            // So do a normal barrier hazard check
-            if (scope_state.IsWriteBarrierHazard(event_queue, src_exec_scope, src_access_scope)) {
-                return HazardResult::HazardVsPriorWrite(&scope_state, usage_info, WRITE_AFTER_WRITE, *scope_state.last_write);
-            }
+        }
+        if (NeedsWAWCheck() && scope_state.IsWriteBarrierHazard(event_queue, src_exec_scope, src_access_scope)) {
+            return HazardResult::HazardVsPriorWrite(&scope_state, usage_info, WRITE_AFTER_WRITE, *scope_state.last_write);
         }
     }
     return {};
@@ -309,14 +302,9 @@ void AccessState::MergeReads(const AccessState& other) {
                 if (other_read.stage == my_read.stage) {
                     if (my_read.tag < other_read.tag) {
                         // Other is more recent, copy in the state
-                        my_read.access_index = other_read.access_index;
-                        my_read.tag = other_read.tag;
-                        my_read.handle_index = other_read.handle_index;
-                        my_read.queue = other_read.queue;
                         // TODO: Phase 2 -- review the state merge logic to avoid false positive from overwriting the barriers
                         //                  May require tracking more than one access per stage.
-                        my_read.barriers = other_read.barriers;
-                        my_read.sync_stages = other_read.sync_stages;
+                        my_read = other_read;
                         if (my_read.stage == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) {
                             // Since I'm overwriting the fragement stage read, also update the input attachment info
                             // as this is the only stage that affects it.
@@ -374,7 +362,12 @@ void AccessState::Update(const SyncAccessInfo& usage_info, const AttachmentAcces
             const auto not_usage_stage = ~usage_stage;
             for (auto& read_access : GetReads()) {
                 if (read_access.stage == usage_stage) {
-                    read_access.Set(usage_stage, usage_info.access_index, attachment_access, tag_ex, queue_id);
+                    // This slot also represents earlier reads from the same stage outside the interlock
+                    const bool mixed_reads =
+                        attachment_access.IsPixelInterlock() && IsReadHazard(usage_stage, read_access) &&
+                        (read_access.queue != queue_id || !attachment_access.SharesPixelInterlock(read_access.attachment_access));
+                    read_access.Set(usage_stage, usage_info.access_index,
+                                    mixed_reads ? AttachmentAccess::NonAttachment() : attachment_access, tag_ex, queue_id);
                 } else if (read_access.barriers & usage_stage) {
                     // If the current access is barriered to this stage, mark it as "known to happen after"
                     read_access.sync_stages |= usage_stage;
@@ -397,7 +390,6 @@ void AccessState::Update(const SyncAccessInfo& usage_info, const AttachmentAcces
             last_read_stages |= usage_stage;
         }
 
-        // Fragment shader reads come in two flavors, and we need to track if the one we're tracking is the special one.
         if (usage_stage == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) {
             // TODO Revisit re: multiple reads for a given stage
             input_attachment_read = (usage_info.access_index == SYNC_FRAGMENT_SHADER_INPUT_ATTACHMENT_READ);
@@ -792,14 +784,19 @@ void AccessState::UpdateStats(AccessContextStats& stats) const {
 #endif
 }
 
+// Normally an intervening read implies the write was made available or a hazard was already reported.
+// An interlocked read can succeed while the write is still unavailable outside the interlock
+bool AccessState::NeedsWAWCheck() const {
+    return last_write && (!HasReads() || (last_write->attachment_access.IsPixelInterlock() &&
+                                          last_write->dependency_chain == VK_PIPELINE_STAGE_2_NONE));
+}
+
 bool AccessState::IsRAWHazard(const SyncAccessInfo& usage_info) const {
     assert(IsRead(usage_info.access_index));
-    // Only RAW vs. last_write if it doesn't happen-after any other read because either:
-    //    * the previous reads are not hazards, and thus last_write must be visible and available to
-    //      any reads that happen after.
-    //    * the previous reads *are* hazards to last_write, have been reported, and if that hazard is fixed
-    //      the current read will be also not be a hazard, thus reporting a hazard here adds no needed information.
-    return last_write.has_value() && (0 == (read_execution_barriers & usage_info.stage_mask)) &&
+    // Ordering a read after an interlocked read does not make the write visible outside the interlock.
+    // Check the actual destination access scope even when the intervening read has an execution barrier
+    return last_write.has_value() &&
+           ((read_execution_barriers & usage_info.stage_mask) == 0 || last_write->attachment_access.IsPixelInterlock()) &&
            last_write->IsWriteHazard(usage_info);
 }
 
@@ -887,7 +884,8 @@ void WriteState::Set(SyncAccessIndex access_index, const AttachmentAccess& attac
 
 bool WriteState::operator==(const WriteState& rhs) const {
     return (access_index == rhs.access_index) && (barriers == rhs.barriers) && (tag == rhs.tag) && (queue == rhs.queue) &&
-           (dependency_chain == rhs.dependency_chain) && (flags == rhs.flags);
+           (dependency_chain == rhs.dependency_chain) && (flags == rhs.flags) &&
+           attachment_access.SamePixelInterlockState(rhs.attachment_access);
 }
 
 bool WriteState::IsWriteHazard(const SyncAccessInfo& usage_info) const { return !barriers[usage_info.access_index]; }

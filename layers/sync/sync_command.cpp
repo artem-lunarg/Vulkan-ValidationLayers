@@ -1297,6 +1297,11 @@ bool ShaderAccessCommand::ValidateImageShaderAccess(const SyncEnvironment& env, 
         ImageRangeGen range_gen =
             MakeImageRangeGen(*image_access.image_view, CastTo3D(render_area.offset), CastTo3D(render_area.extent));
         hazard = access_context.DetectAttachmentHazard(range_gen, image_access.access_index, attachment_access, env.queue_id);
+    } else if (image_access.pixel_interlocked) {
+        const AttachmentAccess interlock{AttachmentAccessType::PixelInterlock, SyncOrdering::kOrderingNone, render_pass_instance_id,
+                                         subpass};
+        ImageRangeGen range_gen = MakeImageRangeGen(*image_access.image_view);
+        hazard = access_context.DetectAttachmentHazard(range_gen, image_access.access_index, interlock, env.queue_id);
     } else {
         hazard = access_context.DetectHazard(*image_access.image_view, image_access.access_index);
     }
@@ -1346,6 +1351,20 @@ void ShaderAccessCommand::Apply(SyncEnvironment& env, ResourceUsageTag tag, Acce
             ImageRangeGen range_gen =
                 MakeImageRangeGen(*access.image_view, CastTo3D(render_area.offset), CastTo3D(render_area.extent));
             access_context.UpdateAttachmentAccessState(range_gen, access.access_index, attachment_access, tag_ex, env.queue_id);
+        } else if (access.pixel_interlocked) {
+            AttachmentAccess interlock{AttachmentAccessType::PixelInterlock, SyncOrdering::kOrderingNone, render_pass_instance_id,
+                                       subpass};
+            ImageRangeGen range_gen = MakeImageRangeGen(*access.image_view);
+            if (access.access_index == SYNC_FRAGMENT_SHADER_SHADER_STORAGE_WRITE) {
+                // The draw may leave some texels untouched. A later interlocked read must also be safe for those texels
+                ImageRangeGen probe = range_gen;
+                const HazardResult prior_hazard =
+                    access_context.DetectAttachmentHazard(probe, SYNC_FRAGMENT_SHADER_SHADER_STORAGE_READ, interlock, env.queue_id);
+                if (prior_hazard.IsHazard()) {
+                    interlock.type = AttachmentAccessType::PixelInterlockWritesOnly;
+                }
+            }
+            access_context.UpdateAttachmentAccessState(range_gen, access.access_index, interlock, tag_ex, env.queue_id);
         } else {
             ImageRangeGen range_gen = MakeImageRangeGen(*access.image_view);
             access_context.UpdateAccessState(range_gen, access.access_index, tag_ex, 0, env.queue_id);

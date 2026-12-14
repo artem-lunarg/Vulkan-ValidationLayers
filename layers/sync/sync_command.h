@@ -455,6 +455,7 @@ struct ShaderAccessCommand {
         VkImageLayout image_layout;
         SyncAccessIndex access_index;
         uint32_t handle_index = vvl::kNoIndex32;
+        bool pixel_interlocked = false;
     };
 
     const vvl::Pipeline* pipeline = nullptr;

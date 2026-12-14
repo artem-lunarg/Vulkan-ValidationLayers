@@ -64,6 +64,9 @@ void DecorationBase::Add(uint32_t decoration, uint32_t value) {
         case spv::DecorationIndex:
             index = value;
             break;
+        case spv::DecorationCoherent:
+            flags |= coherent_bit;
+            break;
         case spv::DecorationNonWritable:
             flags |= nonwritable_bit;
             break;
@@ -353,6 +356,9 @@ void ExecutionModeSet::Add(const Instruction& insn) {
             break;
         case spv::ExecutionModeShader64BitIndexingEXT:
             flags |= shader_64bit_indexing;
+            break;
+        case spv::ExecutionModePixelInterlockOrderedEXT:
+            flags |= pixel_interlock_ordered;
             break;
         case spv::ExecutionModeOpacityMicromapIdKHR:
             flags |= opacity_micromap_khr;
@@ -1159,6 +1165,8 @@ Module::StaticData::StaticData(const Module& module_state, bool parse, Stateless
                 break;
 
             // Access operations
+            case spv::OpBeginInvocationInterlockEXT:
+            case spv::OpEndInvocationInterlockEXT:
             case spv::OpImageSampleImplicitLod:
             case spv::OpImageSampleProjImplicitLod:
             case spv::OpImageSampleProjExplicitLod:
@@ -1493,9 +1501,23 @@ Module::StaticData::StaticData(const Module& module_state, bool parse, Stateless
     }
 
     // Need to get ImageAccesses as EntryPoint's variables depend on it
+    // Estimate interlock regions in instruction order
+    bool inside_interlock = false;
     for (const auto& insn : image_instructions) {
+        if (insn->Opcode() == spv::OpBeginInvocationInterlockEXT || insn->Opcode() == spv::OpEndInvocationInterlockEXT) {
+            inside_interlock = insn->Opcode() == spv::OpBeginInvocationInterlockEXT;
+            continue;
+        }
         auto new_access =
             parsed.image_accesses.emplace_back(std::make_shared<StaticImageAccess>(module_state, *insn, func_parameter_map));
+        if (inside_interlock && (insn->Opcode() == spv::OpImageRead || insn->Opcode() == spv::OpImageWrite)) {
+            // Look for converted, assembled or cached pixel coordinates. Skip constants and explicit integer offsets
+            if (const Instruction* coordinate = module_state.GetAnyConstantDef(insn->Operand(1))) {
+                const auto op = coordinate->Opcode();
+                new_access->pixel_interlock_candidate =
+                    op == spv::OpConvertFToS || op == spv::OpConvertFToU || op == spv::OpCompositeConstruct || op == spv::OpLoad;
+            }
+        }
         if (!new_access->variable_image_insn.empty() && new_access->valid_access) {
             for (const Instruction* image_insn : new_access->variable_image_insn) {
                 parsed.image_access_map[image_insn->ResultId()].push_back(new_access);
@@ -2757,8 +2779,12 @@ ResourceInterfaceVariable::ResourceInterfaceVariable(const Module& module_state,
 
         const auto image_access_it = parsed.image_access_map.find(id);
         if (image_access_it != parsed.image_access_map.end()) {
+            is_pixel_interlocked = is_storage_image && info.image_dim == spv::Dim2D &&
+                                   decorations.Has(DecorationSet::coherent_bit) &&
+                                   entrypoint.execution_mode.Has(ExecutionModeSet::pixel_interlock_ordered);
             for (const auto& image_access_ptr : image_access_it->second) {
                 const auto& image_access = *image_access_ptr;
+                is_pixel_interlocked &= image_access.pixel_interlock_candidate;
 
                 // This is only needed for non-descriptor indexing where all accesses must be valid
                 // For descriptor indexing, we will override this when we know the exact image to use

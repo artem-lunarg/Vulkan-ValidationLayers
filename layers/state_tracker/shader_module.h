@@ -83,6 +83,7 @@ struct DecorationBase {
         no_perspective_bit = 1 << 13,
         descriptor_set_bit = 1 << 14,
         binding_bit = 1 << 15,
+        coherent_bit = 1 << 16,
     };
 
     // bits to know if things have been set or not by a Decoration
@@ -194,6 +195,7 @@ struct ExecutionModeSet {
 
         tile_shading_rate_bit = 1ull << 44,
         opacity_micromap_khr = 1ull << 45,
+        pixel_interlock_ordered = 1ull << 46,
     };
 
     // bits to know if things have been set or not by a Decoration
@@ -295,6 +297,7 @@ struct StaticImageAccess {
     std::vector<const Instruction *> variable_sampler_insn;
     // incase uncaught set of SPIR-V instruction is found, skips validating instead of crashing
     bool valid_access = true;
+    bool pixel_interlock_candidate = false;
 
     const ImageInstruction image_insn;
 
@@ -545,6 +548,7 @@ struct ResourceInterfaceVariable : public VariableBase {
     bool is_storage_buffer{false};
     bool is_uniform_buffer{false};
     bool is_storage_image{false};
+    bool is_pixel_interlocked{false};
     bool is_uniform_texel_buffer{false};
     bool is_storage_texel_buffer{false};
     bool is_input_attachment{false};

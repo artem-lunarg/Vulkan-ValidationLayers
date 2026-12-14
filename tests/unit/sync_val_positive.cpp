@@ -5794,3 +5794,134 @@ TEST_F(PositiveSyncVal, BeginCommandBufferImplicitReset) {
     vk::CmdFillBuffer(m_command_buffer, buffer, 0, 4, 0);
     m_command_buffer.End();
 }
+
+TEST_F(PositiveSyncVal, FragmentShaderPixelInterlock) {
+    TEST_DESCRIPTION("Ordered pixel interlocks synchronize storage image accesses across draws");
+    SetTargetApiVersion(VK_API_VERSION_1_3);
+    AddRequiredExtensions(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
+    AddRequiredFeature(vkt::Feature::fragmentShaderPixelInterlock);
+    AddRequiredFeature(vkt::Feature::fragmentStoresAndAtomics);
+    AddRequiredFeature(vkt::Feature::dynamicRendering);
+    RETURN_IF_SKIP(InitSyncVal());
+    InitDynamicRenderTarget();
+
+    vkt::Image image(*m_device, m_width, m_height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT);
+    image.SetLayout(VK_IMAGE_LAYOUT_GENERAL);
+    vkt::ImageView view = image.CreateView();
+
+    const char* fs_write = R"glsl(
+        #version 450
+        #extension GL_ARB_fragment_shader_interlock : require
+        layout(pixel_interlock_ordered) in;
+        layout(binding = 0, rgba8) uniform coherent writeonly image2D img;
+        layout(location = 0) out vec4 color;
+        void main() {
+            color = vec4(1);
+            beginInvocationInterlockARB();
+            imageStore(img, ivec2(gl_FragCoord.xy), color);
+            endInvocationInterlockARB();
+        }
+    )glsl";
+    const char* fs_read = R"glsl(
+        #version 450
+        #extension GL_ARB_fragment_shader_interlock : require
+        layout(pixel_interlock_ordered) in;
+        layout(binding = 0, rgba8) uniform coherent readonly image2D img;
+        layout(location = 0) out vec4 color;
+        ivec2 pixel;
+        void main() {
+            pixel = ivec2(floor(gl_FragCoord.xy));
+            beginInvocationInterlockARB();
+            color = imageLoad(img, pixel);
+            endInvocationInterlockARB();
+        }
+    )glsl";
+
+    CreatePipelineHelper write_pipe(*this);
+    write_pipe.SetDynamicRendering({m_render_target_fmt});
+    write_pipe.ResetShaderInfo(kVertexDrawPassthroughGlsl, fs_write);
+    write_pipe.dsl_bindings_[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
+    write_pipe.CreateGraphicsPipeline();
+    write_pipe.descriptor_set_->WriteDescriptorImageInfo(0, view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                         VK_IMAGE_LAYOUT_GENERAL);
+    write_pipe.descriptor_set_->UpdateDescriptorSets();
+
+    CreatePipelineHelper read_pipe(*this);
+    read_pipe.SetDynamicRendering({m_render_target_fmt});
+    read_pipe.ResetShaderInfo(kVertexDrawPassthroughGlsl, fs_read);
+    read_pipe.gp_ci_.layout = write_pipe.pipeline_layout_;
+    read_pipe.CreateGraphicsPipeline();
+
+    m_command_buffer.Begin();
+    m_command_buffer.BeginRenderingColor(GetDynamicRenderTarget(), GetRenderTargetArea());
+    vk::CmdBindDescriptorSets(m_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, write_pipe.pipeline_layout_, 0, 1,
+                              &write_pipe.descriptor_set_->set_, 0, nullptr);
+    vk::CmdBindPipeline(m_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, write_pipe);
+    vk::CmdDraw(m_command_buffer, 3, 1, 0, 0);
+    vk::CmdBindPipeline(m_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, read_pipe);
+    vk::CmdDraw(m_command_buffer, 3, 1, 0, 0);
+    vk::CmdBindPipeline(m_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, write_pipe);
+    vk::CmdDraw(m_command_buffer, 3, 1, 0, 0);
+    m_command_buffer.EndRendering();
+    m_command_buffer.End();
+    m_default_queue->SubmitAndWait(m_command_buffer);
+}
+
+TEST_F(PositiveSyncVal, FragmentShaderPixelInterlockReadModifyWrite) {
+    TEST_DESCRIPTION("Two draws read and modify the same storage image inside an ordered pixel interlock");
+    SetTargetApiVersion(VK_API_VERSION_1_3);
+    AddRequiredExtensions(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
+    AddRequiredFeature(vkt::Feature::fragmentShaderPixelInterlock);
+    AddRequiredFeature(vkt::Feature::fragmentStoresAndAtomics);
+    AddRequiredFeature(vkt::Feature::dynamicRendering);
+    RETURN_IF_SKIP(InitSyncVal());
+
+    vkt::Image image(*m_device, 64, 64, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    vkt::ImageView view = image.CreateView();
+
+    const char* fs = R"glsl(
+        #version 450
+        #extension GL_ARB_fragment_shader_interlock : require
+        layout(pixel_interlock_ordered) in;
+        layout(binding = 0, r32ui) uniform coherent uimage2D img;
+        ivec2 pixel;
+        void main() {
+            pixel = ivec2(floor(gl_FragCoord.xy));
+            beginInvocationInterlockARB();
+            uvec4 value = imageLoad(img, pixel);
+            if (value.x < 2u) {
+                imageStore(img, pixel, value + uvec4(1u));
+            }
+            endInvocationInterlockARB();
+        }
+    )glsl";
+
+    CreatePipelineHelper pipe(*this);
+    pipe.SetDynamicRendering({});
+    pipe.ResetShaderInfo(kVertexDrawPassthroughGlsl, fs);
+    pipe.dsl_bindings_[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
+    pipe.CreateGraphicsPipeline();
+    pipe.descriptor_set_->WriteDescriptorImageInfo(0, view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                   VK_IMAGE_LAYOUT_GENERAL);
+    pipe.descriptor_set_->UpdateDescriptorSets();
+
+    VkRenderingInfo rendering_info = vku::InitStructHelper();
+    rendering_info.renderArea.extent = {image.Width(), image.Height()};
+    rendering_info.layerCount = 1;
+
+    const VkClearColorValue clear_color{};
+    const VkImageSubresourceRange range = image.SubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT);
+    m_command_buffer.Begin();
+    image.SetLayout(m_command_buffer, VK_IMAGE_LAYOUT_GENERAL);
+    vk::CmdClearColorImage(m_command_buffer, image, VK_IMAGE_LAYOUT_GENERAL, &clear_color, 1, &range);
+    m_command_buffer.ImageBarrier(image, VK_IMAGE_LAYOUT_GENERAL);
+    m_command_buffer.BeginRendering(rendering_info);
+    vk::CmdBindPipeline(m_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vk::CmdBindDescriptorSets(m_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.pipeline_layout_, 0, 1,
+                              &pipe.descriptor_set_->set_, 0, nullptr);
+    vk::CmdDraw(m_command_buffer, 3, 1, 0, 0);
+    vk::CmdDraw(m_command_buffer, 3, 1, 0, 0);
+    m_command_buffer.EndRendering();
+    m_command_buffer.End();
+    m_default_queue->SubmitAndWait(m_command_buffer);
+}
